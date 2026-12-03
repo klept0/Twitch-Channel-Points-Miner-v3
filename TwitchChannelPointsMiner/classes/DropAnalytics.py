@@ -8,12 +8,17 @@ hands it to a DropAnalytics for each call, so code that still reads that
 state from Twitch sees every change.
 """
 
+import functools
 import json
 import os
 import time
 
 from TwitchChannelPointsMiner.classes.entities.Drop import Drop, utc_now
-from TwitchChannelPointsMiner.classes.Settings import Settings, StreamerSource
+from TwitchChannelPointsMiner.classes.Settings import (
+    DROPS_FILE_MUTEX,
+    Settings,
+    StreamerSource,
+)
 from TwitchChannelPointsMiner.data_migration import ANALYTICS_DATA_VERSION
 
 
@@ -24,6 +29,8 @@ class DropAnalytics(object):
         "progress_last_saved",
         "status_last_saved",
         "track_item_art",
+        "is_watch_reward_drop",
+        "save_snapshot_if_new",
     ]
 
     def __init__(
@@ -33,6 +40,8 @@ class DropAnalytics(object):
         progress_last_saved,
         status_last_saved,
         track_item_art=False,
+        is_watch_reward_drop=None,
+        save_snapshot_if_new=None,
     ):
         # Guards the analytics files and report_state.
         self.mutex = mutex
@@ -43,26 +52,46 @@ class DropAnalytics(object):
         self.progress_last_saved = progress_last_saved
         self.status_last_saved = status_last_saved
         self.track_item_art = track_item_art
+        # is_watch_reward_drop(drop_id): whether the drop is a group of a
+        # stored reward campaign (quest), reported as one row.
+        self.is_watch_reward_drop = is_watch_reward_drop or (lambda drop_id: False)
+        # save_snapshot_if_new(key, minutes, status, save) calls save() when
+        # the snapshot is to be written and records it as saved; Twitch
+        # passes one that also holds back stale copies of quest records.
+        self.save_snapshot_if_new = save_snapshot_if_new or self._save_snapshot_if_new
 
     def save_now_watching(
-        self, streamers_snapshot, streamers_watching, streamer_source
+        self,
+        streamers_snapshot,
+        streamers_watching,
+        streamer_source,
+        streak_selected_indexes=None,
+        watch_reason=None,
     ):
+        """watch_reason(streamer, index, streamer_source,
+        streak_selected_indexes) says why a streamer is watched (see
+        Twitch._watch_reason); without it, by its source alone."""
         if getattr(Settings, "enable_analytics", False) is not True:
             return
 
         entries = []
         for index in streamers_watching:
             streamer = streamers_snapshot[index]
-            source = streamer_source(index)
-            if source == StreamerSource.BADGES:
-                reason = "badge"
-            elif source in (
-                StreamerSource.CATEGORIES,
-                StreamerSource.WILDCARD_CATEGORIES,
-            ):
-                reason = "drops"
+            if watch_reason is not None:
+                reason = watch_reason(
+                    streamer, index, streamer_source, streak_selected_indexes
+                )
             else:
-                reason = "points"
+                source = streamer_source(index)
+                if source == StreamerSource.BADGES:
+                    reason = "badge"
+                elif source in (
+                    StreamerSource.CATEGORIES,
+                    StreamerSource.WILDCARD_CATEGORIES,
+                ):
+                    reason = "drops"
+                else:
+                    reason = "points"
 
             game = streamer.stream.game or {}
             game_name = (game.get("displayName") or game.get("name")) if game else None
@@ -97,17 +126,9 @@ class DropAnalytics(object):
         benefit_override=None,
         item_art_url_override=None,
     ):
-        category_name = category_name_override or "Unknown"
-        campaign_name = campaign_name_override
-        if campaign is not None:
-            campaign_name = campaign_name or campaign.name
-            game = campaign.game or {}
-            category_name = (
-                category_name_override
-                or game.get("displayName")
-                or game.get("name")
-                or "Unknown"
-            )
+        category_name, campaign_name = self.report_category(
+            campaign, campaign_name_override, category_name_override
+        )
 
         # Ignore uncategorized drop entries to keep category views clean.
         if category_name == "Unknown":
@@ -134,10 +155,15 @@ class DropAnalytics(object):
                 else None
             ),
             "failed_to_achieve": (
-                status != "captured"
-                and getattr(drop, "end_at", None) is not None
-                and utc_now() > drop.end_at
-                and drop.current_minutes_watched < drop.minutes_required
+                # Reported failed with its minutes in: the subscription it
+                # also needed was not made by its deadline.
+                status_override == "failed"
+                or (
+                    status != "captured"
+                    and getattr(drop, "end_at", None) is not None
+                    and utc_now() > drop.end_at
+                    and drop.current_minutes_watched < drop.minutes_required
+                )
             ),
             "item_art_url": (
                 item_art_url_override
@@ -198,7 +224,28 @@ class DropAnalytics(object):
 
                 json.dump(data, temp_handle, indent=4)
 
-            os.replace(temp_file, analytics_file)
+            with DROPS_FILE_MUTEX:
+                os.replace(temp_file, analytics_file)
+
+    @staticmethod
+    def report_category(
+        campaign, campaign_name_override=None, category_name_override=None
+    ):
+        """``(category, campaign name)`` a drop is reported under: the
+        dashboard's Drops data and History's drops use the same category, so
+        History can tell which of its claims the Drops data already holds."""
+        category_name = category_name_override or "Unknown"
+        campaign_name = campaign_name_override
+        if campaign is not None:
+            campaign_name = campaign_name or campaign.name
+            game = campaign.game or {}
+            category_name = (
+                category_name_override
+                or game.get("displayName")
+                or game.get("name")
+                or "Unknown"
+            )
+        return category_name, campaign_name
 
     def save_drop_progress(
         self,
@@ -277,9 +324,11 @@ class DropAnalytics(object):
             return []
 
         try:
-            with open(analytics_file, "r", encoding="utf-8") as current:
-                data = json.load(current)
-        except (OSError, json.JSONDecodeError):
+            with DROPS_FILE_MUTEX:
+                with open(analytics_file, "rb") as current:
+                    raw = current.read()
+            data = json.loads(raw.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return []
 
         drops = data.get("drops") if isinstance(data, dict) else None
@@ -380,7 +429,8 @@ class DropAnalytics(object):
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
                 json.dump(data, temp_handle, indent=4)
 
-            os.replace(temp_file, analytics_file)
+            with DROPS_FILE_MUTEX:
+                os.replace(temp_file, analytics_file)
 
         return updated
 
@@ -411,6 +461,13 @@ class DropAnalytics(object):
         self.progress_last_saved[tracking_key] = minutes_watched
         self.status_last_saved[tracking_key] = status
 
+    def _save_snapshot_if_new(self, tracking_key, minutes_watched, status, save):
+        if self.should_save_snapshot(tracking_key, minutes_watched, status) is False:
+            return False
+        self.mark_snapshot_saved(tracking_key, minutes_watched, status)
+        save()
+        return True
+
     def save_snapshot_from_dict(
         self,
         drop_dict,
@@ -433,27 +490,42 @@ class DropAnalytics(object):
         if drop.has_preconditions_met is False:
             return
 
-        is_done = (
-            drop.is_claimed is True
-            or drop.current_minutes_watched >= drop.minutes_required
+        # A drop is reported by its minutes, so one waiting to be claimed
+        # reads as captured before its claim is accepted. That goes for a
+        # reward group too: the record cannot tell a reward claimed outside
+        # the miner from one lost unclaimed (the next repeat follows either
+        # with the same count), and a row that waited for the miner's own
+        # claim would stay in progress for good after the former.
+        is_done = drop.is_claimed is True or (
+            drop.current_minutes_watched >= drop.minutes_required
+            # Its minutes alone do not earn a drop that also needs a
+            # subscription the account has not made.
+            and drop.needs_subscription() is False
         )
         is_expired = (
             getattr(drop, "end_at", None) is not None and utc_now() > drop.end_at
         )
+        if (
+            isinstance(drop_dict.get("_reward_group"), dict)
+            and is_done is not True
+            and drop.start_at > utc_now()
+        ):
+            # A reward group's next repeat, before its window opens: nothing
+            # can be earned on it yet, and a row at 0 minutes would read as
+            # a reward the miner is failing to earn.
+            return
 
         progress_key = self.tracking_key(
             drop,
             campaign_name=campaign_name_override,
             category_name=category_name_override,
         )
+        # Not done by its deadline, whether the minutes or a subscription
+        # were short.
         status = (
             "captured"
             if is_done is True
-            else (
-                "failed"
-                if is_expired and drop.current_minutes_watched < drop.minutes_required
-                else "in_progress"
-            )
+            else ("failed" if is_expired else "in_progress")
         )
 
         effective_status = status_override or status
@@ -466,36 +538,41 @@ class DropAnalytics(object):
                     str(variant.get("item_art_url") or ""),
                 ]
             )
-            if (
-                self.should_save_snapshot(
-                    variant_key,
-                    drop.current_minutes_watched,
-                    effective_status,
-                )
-                is False
-            ):
-                continue
-
-            self.mark_snapshot_saved(
+            self.save_snapshot_if_new(
                 variant_key,
                 drop.current_minutes_watched,
                 effective_status,
-            )
-            self.save_drop_progress(
-                drop,
-                campaign=campaign,
-                streamer_username=streamer_username,
-                campaign_name_override=campaign_name_override,
-                category_name_override=category_name_override,
-                status_override=effective_status,
-                item_name_override=variant.get("name"),
-                benefit_override=variant.get("benefit"),
-                item_art_url_override=variant.get("item_art_url"),
+                functools.partial(
+                    self.save_drop_progress,
+                    drop,
+                    campaign=campaign,
+                    streamer_username=streamer_username,
+                    campaign_name_override=campaign_name_override,
+                    category_name_override=category_name_override,
+                    status_override=effective_status,
+                    item_name_override=variant.get("name"),
+                    benefit_override=variant.get("benefit"),
+                    item_art_url_override=variant.get("item_art_url"),
+                ),
             )
 
     def variant_entries(self, drop):
         variants = []
         benefit_edges = getattr(drop, "benefit_edges", []) or []
+
+        if self.is_watch_reward_drop(drop.id):
+            # One row, named for the group and its repeat as the minute
+            # watcher names it: the reward's own name is the same for every
+            # repeat, and the sync and the watcher write the same row.
+            edge = benefit_edges[0] if benefit_edges else None
+            benefit = edge.get("benefit", {}) if isinstance(edge, dict) else {}
+            return [
+                {
+                    "name": drop.name,
+                    "benefit": benefit.get("name") or drop.benefit,
+                    "item_art_url": self.edge_art_url(benefit) or drop.item_art_url,
+                }
+            ]
 
         if benefit_edges == []:
             variants.append(

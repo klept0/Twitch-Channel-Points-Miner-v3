@@ -56,6 +56,31 @@ to discovered channels. If a username is both explicitly configured and found by
 category discovery, it remains explicitly configured and keeps its explicit
 settings.
 
+### Reward campaigns earned by watching
+
+Twitch also runs sitewide reward campaigns (quests), such as a game's launch
+celebration, which it lists apart from Drop campaigns. A category counts as
+active for one of these when part of the campaign is earned by watch time in
+that category. For example, a campaign may award a badge for watching the
+category for an hour on each of six days. The miner then:
+
+- watches a channel in the category until the current repeat's minutes are
+  in, claims the reward, and returns when the next window opens;
+- leaves out the rewards that need a subscription, and any reward on a track
+  where your account has to pick a lane;
+- shows each repeat as its own drop, for example `Daily Chest (repeat 3 of 6)`.
+- logs the minutes when they start and at each quarter of the way, for
+  example `Launch Celebration - Daily Chest (repeat 3 of 6): 31/60 minutes
+  watched`, and `Reward earned: ...` when Twitch counts a reward without a
+  claim. The progress bar printed for Drops is not shown for these.
+
+Any live channel in the category counts, with the Drops tag or without. When
+the category also has a Drop campaign, Drops-enabled channels are picked
+first, because they earn both; the others are used when none is live.
+
+Nothing has to be configured beyond listing the category. A reward campaign
+that only asks for subscriptions is still skipped.
+
 ## Category configuration reference
 
 | Option | Default | Description |
@@ -71,6 +96,7 @@ settings.
 | `drop_progress_stall_minutes` | `10` | Rotate to another eligible category channel when authenticated Drop progress remains unchanged for this many minutes. The minimum is `5`; `0` disables stall detection. |
 | `drop_pick_stickiness_minutes` | `15` | Keep watching the currently picked drop channel unless another eligible campaign's deadline is at least this many minutes closer, the channel goes offline, its campaign finishes/ends, or the in-progress drop can no longer complete before its campaign deadline. While the in-progress drop can still finish in time, the pick is held even past the margin. `0` disables stickiness (always switch to the soonest-expiring campaign). |
 | `watch_status_interval_minutes` | `15` | The *Watching for points* status line is logged only when the watched streams, their watch reasons, or their Drop campaigns change. An unchanged line is repeated after this many minutes as a sign of life; `0` logs it only on change. Repeats in between are logged at `DEBUG`, so a file log at `file_level=logging.DEBUG` keeps the full timeline. |
+| `watch_streak_max_minutes` | `20` | Stop prioritizing a pending watch streak that Twitch hasn't confirmed after this many minutes in a watch slot per broadcast, so it no longer bypasses `points_limit` or holds a slot. Kept between `11` and `60`. See [Watch streaks](watch-streak.md#unconfirmed-streaks). |
 | `category_drops_override_streamers` | `False` | Twitch counts Drops progress on only one channel at a time, so the miner watches a single Drops stream (category, wildcard, badge, or a configured/followed streamer with an active Drop), chosen by `streamer_source_priority`, and fills the other slot with a points-only stream. When `True`, a configured or followed streamer's Drops for a game that is not in `categories` rank below every discovered Drops stream, even if `STREAMERS`/`FOLLOWERS` rank higher. |
 | `drop_badge_catalog` | `True` | On startup, classify rewards from the shared Drops gist against the shared Twitch badge catalog and persist the result in the config directory. |
 | `drop_badge_refresh_interval_hours` | `1` | Hours between checks for new campaigns. Positive values have a one-hour minimum; `0` keeps the startup check but disables periodic checks. |
@@ -323,7 +349,9 @@ MINE_CONFIG = {
 | Symptom | What to check |
 |---|---|
 | No category streamers are loaded | Confirm the game has an active, incomplete campaign and try its Twitch directory URL. Enable `print_open_drop_campaigns_on_load=True` to inspect detected campaigns. |
+| A category with a reward campaign (quest) stops being watched | A repeating reward is earned once per window, usually a day. The miner leaves the category when the current repeat is earned and returns when the next window opens. Subscription rewards in the same campaign are never mined. |
 | A live channel is skipped | With `category_drops_enabled=True`, it must have the `DropsEnabled` tag. Restricted campaigns may also require the channel to be on the campaign's allowlist. |
+| A channel is skipped with "the account is banned in this channel" or "timed out" | Twitch reports that your account is banned or timed out there. A timed-out channel comes back when the timeout ends; a lifted ban is noticed within 6 hours. |
 | A forced streamer is skipped | Confirm the login is live, streaming the requested game, and has the Drops tag when required. |
 | The chosen channels are unexpected | Check `category_sort`, `category_limit`, category order, and `CategoryCampaignOrder`. Restricted campaign allowlists take precedence over a normal category search. |
 | A removed category still affects selection | Refresh only adds streamers; restart the miner to remove already-loaded category channels. |

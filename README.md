@@ -39,6 +39,8 @@ Read more about the channel points [here](https://help.twitch.tv/s/article/chann
 ## Community
 If you want to help with this project, please leave a star 🌟 and share it with your friends! 😎
 
+Join the [Discord server](https://discord.gg/wXKrbREK2q) to ask questions, get help with your setup, and chat with other users. 💬
+
 If you want to support development, you can donate through Ko-fi or cryptocurrency:
 
 [![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/B0B61NBJ0)
@@ -262,6 +264,7 @@ categories, and analytics.
 | [Notifications](docs/notifications.md) | Telegram, Discord, webhook, ntfy, Apprise, Matrix, Pushover, Gotify, email, events |
 | [Predictions](docs/predictions.md) | `BetSettings`, bet strategies, `FilterCondition`, `DelayMode` |
 | [Analytics](docs/analytics.md) | The analytics server, HTTPS reverse proxy, analytics storage |
+| [History](docs/history.md) | Durable streamer sessions, watch time, points, streak, drop and per-game history |
 | [Logs](docs/logs.md) | Full and compact log formats, the graceful-shutdown report |
 | [Docker](docs/docker.md) | Container images, graceful shutdowns, Portainer |
 | [Windows](docs/windows.md) | Standard and portable builds, setup, updates, troubleshooting |

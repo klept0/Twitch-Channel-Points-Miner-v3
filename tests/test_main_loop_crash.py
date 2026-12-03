@@ -6,7 +6,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
-from TwitchChannelPointsMiner.classes.Exceptions import StreamerDoesNotExistException
+from TwitchChannelPointsMiner.classes.Exceptions import (
+    StreamerDoesNotExistException,
+    WrongCookiesException,
+)
 from TwitchChannelPointsMiner.classes.Settings import Events
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
 from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
@@ -192,6 +195,33 @@ def test_mine_stops_workers_and_exits_non_zero_when_run_crashes():
     assert logger.error.call_args.kwargs["exc_info"] is True
 
 
+def test_mine_reports_a_failed_login_without_calling_it_unexpected():
+    miner = _miner()
+    miner.streamers = []
+    miner.ws_pool = None
+
+    with (
+        patch.object(
+            TwitchChannelPointsMiner,
+            "run",
+            side_effect=WrongCookiesException(
+                "TV login failed; see the messages above"
+            ),
+        ),
+        patch(f"{MODULE}.logger") as logger,
+    ):
+        with pytest.raises(SystemExit) as exit_info:
+            miner.mine([])
+    assert exit_info.value.code == 1
+
+    logger.error.assert_called_once()
+    message = logger.error.call_args.args[0]
+    assert "couldn't log in: TV login failed" in message
+    assert "unexpected" not in message
+    assert logger.error.call_args.kwargs["exc_info"] is False
+    assert logger.error.call_args.kwargs["extra"]["force_alert"] is True
+
+
 def test_mine_does_not_stop_workers_when_a_restart_was_requested():
     # The restart replaces the process, so the workers keep running until then.
     miner = _miner()
@@ -248,6 +278,35 @@ def test_mine_does_not_stop_workers_again_after_end():
     ):
         miner.mine([])
 
+    miner.ws_pool.end.assert_not_called()
+
+
+def test_mine_returns_only_once_another_threads_shutdown_finished():
+    """The desktop app's window stops the workers on its own thread; the
+    miner thread's cleanup (ending History's journal run) must follow it."""
+
+    miner = _miner()
+    miner.ws_pool = MagicMock()
+    miner.twitch.restart_requested = threading.Event()
+    miner.workers_stopping = threading.Event()
+    miner.workers_stopped = threading.Event()
+    miner.running = False
+
+    def window_stops_the_miner(*_args, **_kwargs):
+        miner.running = True
+        miner.workers_stopping.set()
+        miner.running = miner.twitch.running = False
+
+    with patch.object(
+        TwitchChannelPointsMiner, "run", side_effect=window_stops_the_miner
+    ):
+        mining = threading.Thread(target=miner.mine, args=([],))
+        mining.start()
+        mining.join(timeout=0.2)
+        assert mining.is_alive()
+        miner.workers_stopped.set()
+        mining.join(timeout=5)
+    assert not mining.is_alive()
     miner.ws_pool.end.assert_not_called()
 
 
@@ -612,6 +671,65 @@ def test_stop_workers_retires_and_waits_for_the_running_irc_thread():
     streamer.retire_chat.assert_called_once_with(timeout=10)
 
 
+def test_stop_workers_waits_for_a_reward_claim_still_being_answered():
+    # Twitch can take over a minute to answer a claim. Left running, it
+    # would be recorded after the final report state is saved.
+    miner = _miner()
+    thread = MagicMock()
+    thread.is_alive.side_effect = [True, False]
+    miner.twitch.watch_reward_claim_thread = thread
+
+    with patch(f"{MODULE}.logger") as logger:
+        miner._TwitchChannelPointsMiner__stop_workers()
+
+    thread.join.assert_called_once_with(timeout=60)
+    logger.warning.assert_not_called()
+
+
+def test_stop_workers_saves_what_a_reward_claim_recorded_while_it_waited():
+    # The report state is saved first thing and again at the end; a claim
+    # answered during the wait is recorded in between.
+    miner = _miner()
+    events = []
+    thread = MagicMock()
+    thread.is_alive.side_effect = [True, False]
+    thread.join.side_effect = lambda timeout: events.append("joined")
+    miner.twitch.watch_reward_claim_thread = thread
+
+    with patch.object(
+        TwitchChannelPointsMiner,
+        "_TwitchChannelPointsMiner__save_daily_report_state_safely",
+        side_effect=lambda retire_all=False: events.append("saved"),
+    ):
+        miner._TwitchChannelPointsMiner__stop_workers()
+
+    assert events == ["saved", "joined", "saved"]
+
+
+def test_stop_workers_does_not_wait_for_a_reward_claim_thread_that_is_done():
+    miner = _miner()
+    thread = MagicMock()
+    thread.is_alive.return_value = False
+    miner.twitch.watch_reward_claim_thread = thread
+
+    miner._TwitchChannelPointsMiner__stop_workers()
+
+    thread.join.assert_not_called()
+
+
+def test_stop_workers_goes_on_when_a_reward_claim_never_finishes():
+    miner = _miner()
+    thread = MagicMock()
+    thread.is_alive.return_value = True
+    miner.twitch.watch_reward_claim_thread = thread
+
+    with patch(f"{MODULE}.logger") as logger:
+        miner._TwitchChannelPointsMiner__stop_workers()
+
+    thread.join.assert_called_once_with(timeout=60)
+    assert "Reward campaign claim thread" in logger.warning.call_args.args[0]
+
+
 def test_late_status_update_after_shutdown_does_not_start_a_chat(monkeypatch):
     # An online/offline update still in flight when the miner stops (e.g. the
     # minute watcher's) must not start a chat for the streamer afterwards.
@@ -739,3 +857,35 @@ def test_start_does_not_run_a_socket_force_closed_before_its_thread_ran(monkeypa
     threads[0].join(timeout=5)
 
     assert ran == []
+
+
+def test_shutdown_ends_the_journal_run_after_the_workers_stopped():
+    miner = _miner()
+    order = []
+
+    def save_state(self, retire_all=False):
+        order.append("save")
+
+    with (
+        patch.object(TwitchChannelPointsMiner, "run", side_effect=IndexError("boom")),
+        patch.object(
+            TwitchChannelPointsMiner,
+            "_TwitchChannelPointsMiner__save_daily_report_state_safely",
+            save_state,
+        ),
+        patch(
+            "TwitchChannelPointsMiner.history.stop_journal",
+            lambda: order.append("journal"),
+        ),
+        patch(
+            "TwitchChannelPointsMiner.history.stop_history",
+            lambda: order.append("history"),
+        ),
+        patch(f"{MODULE}.logger"),
+    ):
+        with pytest.raises(SystemExit):
+            miner.mine([])
+
+    # run_end is written once nothing writes records any more, then History
+    # imports it, then the report state is saved.
+    assert order[-3:] == ["journal", "history", "save"]

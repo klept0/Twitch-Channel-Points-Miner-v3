@@ -17,11 +17,17 @@ from typing import Any, Callable
 from TwitchChannelPointsMiner.classes.entities.Drop import Drop
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
 from TwitchChannelPointsMiner.classes.Settings import Events
+from TwitchChannelPointsMiner.history import journal as history_journal
 
 logger = logging.getLogger(__name__)
 
 # A drop that just reached 100% gets one prompt claim pass in this window.
 PROMPT_CLAIM_DEBOUNCE_SECONDS = 300
+# How often a PubSub claim worker waiting for a running claim pass checks
+# whether the miner is stopping.
+DROP_CLAIM_LOCK_POLL_SECONDS = 1.0
+# How long a PubSub claim worker waits for a running claim pass.
+DROP_CLAIM_LOCK_WAIT_SECONDS = 300
 # Twitch can accept a claim while the inventory keeps listing the drop as
 # unclaimed. Wait this long before claiming the same drop instance again.
 ACCEPTED_CLAIM_RETRY_SECONDS = 60 * 60
@@ -40,6 +46,7 @@ class DropClaims(object):
         "claim_lock",
         "accepted_drop_ids",
         "accepted_drop_claims",
+        "accepted_claim_drop_ids",
         "unlinked_drop_claims",
         "claim_requests_sent",
         "prompt_claim_lock",
@@ -51,6 +58,10 @@ class DropClaims(object):
         "_log_drop_check",
         "_forget_inventory_minutes",
         "_claim_finished",
+        "_claims_stopping",
+        "_pause_claims",
+        "_start_claim_thread",
+        "_journal_claim",
     ]
 
     def __init__(
@@ -61,6 +72,10 @@ class DropClaims(object):
         log_drop_check: Callable[..., None],
         forget_inventory_minutes: Callable[[Any], None],
         claim_finished: Callable[[Any, Any], None] | None = None,
+        claims_stopping: Callable[[], bool] | None = None,
+        pause_claims: Callable[[float], bool] | None = None,
+        start_claim_thread: Callable[..., bool] | None = None,
+        journal_claim: Callable[..., None] | None = None,
     ):
         """
         claim_rewards(drop_instance_id) sends the claim and returns the GQL
@@ -70,6 +85,13 @@ class DropClaims(object):
         forget_inventory_minutes(drop) drops the inventory minutes of a drop
         whose claim was accepted. claim_finished(drop, result) is called
         under the claim lock with the result of every claim attempt.
+        claims_stopping() says the miner is stopping, so no new claim work
+        starts. pause_claims(seconds) waits between claim steps and returns
+        claims_stopping() (at once, when a stop ends the wait).
+        start_claim_thread(target, name, args) starts a claim thread that
+        shutdown knows of, and returns whether it started one.
+        journal_claim(drop, variants, **details) writes an accepted claim to
+        History's journal and never raises.
         """
         self._claim_rewards = claim_rewards
         self._get_inventory = get_inventory
@@ -77,6 +99,10 @@ class DropClaims(object):
         self._log_drop_check = log_drop_check
         self._forget_inventory_minutes = forget_inventory_minutes
         self._claim_finished = claim_finished
+        self._claims_stopping = claims_stopping or (lambda: False)
+        self._pause_claims = pause_claims or self._sleep_then_check_stopping
+        self._start_claim_thread = start_claim_thread or self._start_daemon_thread
+        self._journal_claim = journal_claim
         # Serializes claims: the sync and prompt-claim passes can reach the
         # same drop at once.
         self.claim_lock = Lock()
@@ -86,6 +112,9 @@ class DropClaims(object):
         # drop_instance_id -> monotonic time Twitch accepted its claim, or of
         # the last retry since then.
         self.accepted_drop_claims: dict[str, float] = {}
+        # drop_instance_id -> the drop ID it was last accepted for. A
+        # repeating reward group is claimed under one ID once per repeat.
+        self.accepted_claim_drop_ids: dict[str, str] = {}
         # drop_instance_id -> the claim Twitch accepted but will not deliver
         # until the campaign's game account is linked (see
         # _record_unlinked_claim). Written only under the claim lock and
@@ -99,6 +128,15 @@ class DropClaims(object):
         # claim and a PubSub claim never run at once.
         self.prompt_claim_pass_lock = Lock()
         self.prompt_claim_last: dict[str, float] = {}
+
+    def _sleep_then_check_stopping(self, seconds):
+        time.sleep(seconds)
+        return self._claims_stopping()
+
+    @staticmethod
+    def _start_daemon_thread(target, name, args=()):
+        Thread(target=target, name=name, args=args, daemon=True).start()
+        return True
 
     def mark_drop_accepted(self, drop):
         # Twitch accepted the claim (even one it will not deliver until the
@@ -351,6 +389,7 @@ class DropClaims(object):
         campaign_name_override=None,
         category_name_override=None,
         campaign_link=None,
+        campaign_id_override=None,
     ):
         # Held across the request so a concurrent pass sees the accepted claim
         # instead of claiming and notifying a second time.
@@ -362,6 +401,7 @@ class DropClaims(object):
                 campaign_name_override=campaign_name_override,
                 category_name_override=category_name_override,
                 campaign_link=campaign_link,
+                campaign_id_override=campaign_id_override,
             )
             if self._claim_finished is not None:
                 self._claim_finished(drop, result)
@@ -375,6 +415,7 @@ class DropClaims(object):
         campaign_name_override=None,
         category_name_override=None,
         campaign_link=None,
+        campaign_id_override=None,
     ):
         now = time.monotonic()
         self.unlinked_drop_claims = self._unlinked_drop_claims_alive(now)
@@ -434,8 +475,60 @@ class DropClaims(object):
                     **self.unlinked_drop_claims,
                     instance_id: {**unlinked, "stamp": now},
                 }
+
+        def journal_claim(already_claimed):
+            # Before the Drops data entry, which can only be written later.
+            # Never raises: on the retry paths it runs before the claim
+            # request, which must still be sent. Returns the drop's reward
+            # variants, for the Drops data entry ([] when unreadable).
+            variants = []
+            try:
+                try:
+                    variants = self._drop_analytics().variant_entries(drop)
+                except Exception:
+                    logger.debug("Unable to read a drop's rewards", exc_info=True)
+                    variants = []
+                if self._journal_claim is not None:
+                    self._journal_claim(
+                        drop,
+                        variants,
+                        campaign=campaign,
+                        campaign_name_override=campaign_name_override,
+                        category_name_override=category_name_override,
+                        campaign_id=self._link_campaign_id(campaign, campaign_link)
+                        or campaign_id_override,
+                        already_claimed=already_claimed,
+                    )
+            except Exception:
+                logger.debug("Unable to journal a drop claim", exc_info=True)
+            return variants
+
+        def has_unwritten_claim():
+            try:
+                return bool(
+                    getattr(drop, "id", None)
+                ) and history_journal.JOURNAL.has_unwritten_claim(
+                    f"{drop.drop_instance_id}|{drop.id}"
+                )
+            except Exception:
+                logger.debug("Unable to read History's journal", exc_info=True)
+                return False
+
         accepted_at = self.accepted_drop_claims.get(instance_id)
+        accepted_for = self.accepted_claim_drop_ids
+        if accepted_at is not None and accepted_for.get(instance_id) not in [
+            None,
+            str(drop.id),
+        ]:
+            # A repeating reward group is claimed under one ID once per
+            # repeat, and each repeat is a different drop: this is a new
+            # claim, not a retry of the accepted one.
+            accepted_at = None
         if accepted_at is not None:
+            # Twitch accepted it in this process. Writes nothing once
+            # History has the claim; a record that could not be written then
+            # is written now, whatever this pass does with the claim.
+            journal_claim(False)
             if (now - accepted_at) < ACCEPTED_CLAIM_RETRY_SECONDS:
                 # Repeats on every claim pass while the inventory lags.
                 self._log_drop_check(
@@ -453,7 +546,16 @@ class DropClaims(object):
                 "unclaimed after Twitch accepted it",
                 extra={"emoji": ":package:"},
             )
+        elif has_unwritten_claim():
+            # Twitch accepted it before, but History's record could not be
+            # written then, and the accepted claim is no longer remembered
+            # here: written now, whatever this request does.
+            journal_claim(False)
 
+        if self._claims_stopping():
+            # The miner stopped while this claim waited for the claim lock:
+            # no new request (one already sent is finished by its caller).
+            return False
         self.claim_requests_sent = self.claim_requests_sent + 1
         try:
             response = self._claim_rewards(drop.drop_instance_id)
@@ -492,6 +594,14 @@ class DropClaims(object):
                     if (now - stamp) < 2 * ACCEPTED_CLAIM_RETRY_SECONDS
                 }
                 self.accepted_drop_claims[drop.drop_instance_id] = now
+                self.accepted_claim_drop_ids = {
+                    **{
+                        instance_id: drop_id
+                        for instance_id, drop_id in accepted_for.items()
+                        if instance_id in self.accepted_drop_claims
+                    },
+                    drop.drop_instance_id: str(drop.id),
+                }
                 self.mark_drop_accepted(drop)
                 if accepted_at is not None:
                     return True
@@ -522,17 +632,29 @@ class DropClaims(object):
                             f"campaign {campaign.id} final drop {drop.id} claimed; "
                             "waiting for inventory completion confirmation"
                         )
-                for variant in self._drop_analytics().variant_entries(drop):
-                    self._drop_analytics().save_drop(
-                        drop,
-                        campaign=campaign,
-                        streamer_username=streamer_username,
-                        campaign_name_override=campaign_name_override,
-                        category_name_override=category_name_override,
-                        item_name_override=variant.get("name"),
-                        benefit_override=variant.get("benefit"),
-                        item_art_url_override=variant.get("item_art_url"),
-                    )
+                variants = journal_claim(
+                    response.status == "DROP_INSTANCE_ALREADY_CLAIMED"
+                )
+                # Twitch accepted the claim: the Drops data entries can't make
+                # this report it as failed, and one reward that fails to save
+                # doesn't stop the others.
+                for variant in variants:
+                    try:
+                        self._drop_analytics().save_drop(
+                            drop,
+                            campaign=campaign,
+                            streamer_username=streamer_username,
+                            campaign_name_override=campaign_name_override,
+                            category_name_override=category_name_override,
+                            item_name_override=variant.get("name"),
+                            benefit_override=variant.get("benefit"),
+                            item_art_url_override=variant.get("item_art_url"),
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Unable to save a claimed drop to the Drops data",
+                            exc_info=True,
+                        )
                 return True
             logger.error(f"Unable to claim {drop}: unexpected status {response.status}")
             return False
@@ -564,7 +686,10 @@ class DropClaims(object):
                         drop = Drop(drop_dict)
                         drop.update(drop_dict["self"])
                         campaign_drops.append(drop)
-                        if drop.is_claimable is True:
+                        # Once the miner stops, nothing more is claimed (a
+                        # request already sent still completes); the drops
+                        # are still listed, so the checks below stay right.
+                        if drop.is_claimable is True and not self._claims_stopping():
                             sent_before = self.claim_requests_sent
                             drop.is_claimed = self.claim_drop(
                                 drop,
@@ -577,7 +702,7 @@ class DropClaims(object):
                             # Pace requests only; a claim skipped by its
                             # backoff sent nothing.
                             if self.claim_requests_sent != sent_before:
-                                time.sleep(random.uniform(5, 10))
+                                self._pause_claims(random.uniform(5, 10))
                     if campaign_drops and all(
                         drop.is_claimed is True for drop in campaign_drops
                     ):
@@ -597,23 +722,33 @@ class DropClaims(object):
         logger.debug(f"PubSub drop-claim received: {data}")
         if not data.get("drop_instance_id"):
             return
-        Thread(
-            target=self._claim_drops_from_event_worker,
-            name="Drop claim (PubSub)",
-            daemon=True,
-        ).start()
+        self._start_claim_thread(
+            self._claim_drops_from_event_worker, "Drop claim (PubSub)", ()
+        )
 
     def _claim_drops_from_event_worker(self):
-        # Give the inventory a moment to reflect the new dropInstanceID
-        time.sleep(random.uniform(2, 5))
+        # Give the inventory a moment to reflect the new dropInstanceID; a
+        # stop ends the wait at once.
+        if self._pause_claims(random.uniform(2, 5)):
+            return
         # A running pass may hold an inventory that predates this drop: wait for
         # it to finish, then run our own sweep rather than dropping the event.
-        if not self.prompt_claim_pass_lock.acquire(timeout=300):
-            logger.warning(
-                "Drop claim after PubSub event timed out waiting for a running claim pass"
-            )
-            return
+        # Waits in short steps, so a stop is noticed while waiting.
+        deadline = time.monotonic() + DROP_CLAIM_LOCK_WAIT_SECONDS
+        while not self.prompt_claim_pass_lock.acquire(
+            timeout=DROP_CLAIM_LOCK_POLL_SECONDS
+        ):
+            if self._claims_stopping():
+                return
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Drop claim after PubSub event timed out waiting for a running "
+                    "claim pass"
+                )
+                return
         try:
+            if self._claims_stopping():
+                return
             self.claim_all_drops_from_inventory()
         except Exception:
             logger.error(
@@ -641,12 +776,10 @@ class DropClaims(object):
                 for instance_id, stamp in self.prompt_claim_last.items()
                 if (now - stamp) < PROMPT_CLAIM_DEBOUNCE_SECONDS
             }
-        Thread(
-            target=self._run_prompt_claim,
-            args=(drop, campaign),
-            name=f"prompt-claim-{campaign.id}",
-            daemon=True,
-        ).start()
+        if not self._start_claim_thread(
+            self._run_prompt_claim, f"prompt-claim-{campaign.id}", (drop, campaign)
+        ):
+            self._clear_prompt_claim_debounce(drop.drop_instance_id)
 
     def _clear_prompt_claim_debounce(self, drop_instance_id):
         # The debounce entry is written optimistically, before the claim is
@@ -669,6 +802,9 @@ class DropClaims(object):
             self._clear_prompt_claim_debounce(drop.drop_instance_id)
             return
         try:
+            if self._claims_stopping():
+                self._clear_prompt_claim_debounce(drop.drop_instance_id)
+                return
             logger.info(
                 f"Drop '{drop.name}' of campaign '{campaign.name}' reached 100%; "
                 "claiming inventory drops promptly"

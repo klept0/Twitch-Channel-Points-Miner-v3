@@ -61,6 +61,9 @@ class StreamSelection(object):
     # Identifies the Drops slot conflict, so a repeat is logged once.
     drop_conflict_key: Optional[tuple]
     drop_conflict_message: Optional[str]
+    # Slots Priority.STREAK filled, as opposed to channels with a pending
+    # streak that an earlier priority already picked.
+    streak_selected: frozenset[int] = frozenset()
 
 
 class StreamSelector(object):
@@ -77,6 +80,9 @@ class StreamSelector(object):
         "_configured_category_slugs",
         "_drop_cover_revoked",
         "_drop_inventory_progress",
+        "_channel_ban_active",
+        "_is_streak_only",
+        "_streak_worth_watching",
     ]
 
     def __init__(
@@ -85,7 +91,7 @@ class StreamSelector(object):
         drops_condition: Callable[[Any], Any],
         previous_pick_still_farming: Callable[[Any], Any],
         has_reached_points_limit: Callable[[Any], Any],
-        has_pending_watch_streak: Callable[[Any, float], Any],
+        has_pending_watch_streak: Callable[[Any], Any],
         in_progress_drop_needs: Callable[[str, str], Optional[tuple]],
         slugify: Callable[[str], str],
         previous_drop_pick: Optional[str] = None,
@@ -94,6 +100,9 @@ class StreamSelector(object):
         configured_category_slugs: Optional[set] = None,
         drop_cover_revoked: Optional[set] = None,
         drop_inventory_progress: Optional[dict] = None,
+        channel_ban_active: Optional[Callable[[Any, float], bool]] = None,
+        is_streak_only: Optional[Callable[[Any], bool]] = None,
+        streak_worth_watching: Optional[Callable[[Any], Any]] = None,
     ):
         self._drops_condition = drops_condition
         self._previous_pick_still_farming = previous_pick_still_farming
@@ -114,6 +123,15 @@ class StreamSelector(object):
         self._drop_cover_revoked = drop_cover_revoked
         # Inventory progress by game slug.
         self._drop_inventory_progress = drop_inventory_progress
+        # Whether the account is banned or timed out in a channel (#331).
+        self._channel_ban_active = channel_ban_active or (lambda streamer, now: False)
+        # A streak-only streamer is watched for its pending streak alone.
+        self._is_streak_only = is_streak_only or (lambda streamer: False)
+        # Whether a pending streak is worth a slot (a streak-only channel
+        # only needs a broadcast's first minutes).
+        self._streak_worth_watching = streak_worth_watching or (
+            lambda streamer: self._has_pending_watch_streak(streamer)
+        )
 
     def select(
         self,
@@ -137,6 +155,7 @@ class StreamSelector(object):
             i
             for i in range(0, len(streamers_snapshot))
             if streamers_snapshot[i].is_online is True
+            and not self._channel_ban_active(streamers_snapshot[i], now)
             and (
                 not is_drop_discovered(streamers_snapshot[i])
                 or self._drops_condition(streamers_snapshot[i]) is True
@@ -153,8 +172,11 @@ class StreamSelector(object):
                 or (now - streamers_snapshot[i].online_at) > 30
             )
             and (
-                self._has_reached_points_limit(streamers_snapshot[i]) is False
-                or self._has_pending_watch_streak(streamers_snapshot[i], now)
+                (
+                    self._has_reached_points_limit(streamers_snapshot[i]) is False
+                    and not self._is_streak_only(streamers_snapshot[i])
+                )
+                or self._streak_worth_watching(streamers_snapshot[i])
             )
             and (
                 (
@@ -175,6 +197,9 @@ class StreamSelector(object):
         max_watch_amount = streams_watched
         # Indexes given a watch slot, before the Drops arbitration below.
         slotted: set[int] = set()
+        # Slots Priority.STREAK filled, as opposed to channels with a
+        # pending streak that an earlier priority already picked.
+        streak_selected: set[int] = set()
 
         default_source_priority = [
             StreamerSource.STREAMERS,
@@ -432,9 +457,9 @@ class StreamSelector(object):
 
                 elif prior == Priority.STREAK:
                     for index in available_source_indexes:
-                        if self._has_pending_watch_streak(
-                            streamers_snapshot[index], now
-                        ):
+                        if self._has_pending_watch_streak(streamers_snapshot[index]):
+                            if index not in slotted:
+                                streak_selected.add(index)
                             slotted.add(index)
                             if remaining_watch_amount() <= 0:
                                 break
@@ -681,6 +706,18 @@ class StreamSelector(object):
                 if campaign.has_watchable_drops()
             ]
 
+        def _earned_parts(campaign):
+            # What watching a stream earns of a campaign, to compare
+            # between streams. A Drop campaign is earned whole. A reward
+            # campaign's stream holds only the groups its category counts
+            # toward, so two streams of one campaign can earn different
+            # rewards: each group is a part. Only the groups watching can
+            # add to now: one that is earned, or waits for a subscription,
+            # is no reward another stream of the campaign would be missing.
+            if getattr(campaign, "reward_categories", None) and campaign.drops:
+                return [(campaign.id, drop.id) for drop in campaign.watchable_drops()]
+            return [campaign.id]
+
         @functools.lru_cache(maxsize=None)
         def _drop_campaign_key(index):
             # The campaign IDs a stream would earn, or None when that
@@ -692,7 +729,9 @@ class StreamSelector(object):
                 getattr(campaign, "channels", None) for campaign in campaigns
             ):
                 return None
-            return frozenset(campaign.id for campaign in campaigns)
+            return frozenset(
+                part for campaign in campaigns for part in _earned_parts(campaign)
+            )
 
         drop_cover_revoked = self._drop_cover_revoked or set()
         # The stall check is a covering stream's safety net: it needs
@@ -729,9 +768,10 @@ class StreamSelector(object):
                 getattr(streamer.stream, "channel_campaign_ids", None) or []
             )
             return frozenset(
-                campaign.id
+                part
                 for campaign in _watchable_campaigns(index)
                 if campaign.id in advertised
+                for part in _earned_parts(campaign)
             )
 
         def _covers_discovered(index, discovered_index):
@@ -762,7 +802,7 @@ class StreamSelector(object):
             # streak (when the user prioritizes streaks) is only a
             # few minutes of overlap - both may stay watched.
             if streak_priority and index not in discovered_tiers:
-                if self._has_pending_watch_streak(streamers_snapshot[index], now):
+                if self._has_pending_watch_streak(streamers_snapshot[index]):
                     return True
             kept_key = _drop_campaign_key(kept_index)
             return kept_key is not None and kept_key == _drop_campaign_key(index)
@@ -923,4 +963,5 @@ class StreamSelector(object):
             drop_conflict_message=(
                 "; ".join(drop_conflict_parts) if drop_conflict_parts else None
             ),
+            streak_selected=frozenset(streak_selected),
         )

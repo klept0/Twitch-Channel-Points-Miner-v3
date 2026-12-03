@@ -3,6 +3,8 @@
 """Stable application runner and Docker configuration compatibility layer."""
 
 import argparse
+import dis
+import gc
 import hashlib
 import logging
 import math
@@ -14,11 +16,22 @@ import time
 import types
 from pathlib import Path
 
-from TwitchChannelPointsMiner.config_editor import ConfigEditError, migrate_web_config
+from TwitchChannelPointsMiner.config_editor import (
+    CONFIG_FILE_MUTEX,
+    WEB_CONFIG_FILENAME,
+    ConfigEditError,
+    migrate_web_config,
+)
 from TwitchChannelPointsMiner.config_migration import (
+    ConfigChangedError,
     ConfigMigrationError,
     convert_runner,
+    late_import_repair,
+    late_imports_backup,
     migrate_config,
+    reads_text,
+    update_current_version_backup,
+    write_config,
 )
 
 DEFAULT_CONFIG_DIR = Path("/usr/src/app/config")
@@ -27,7 +40,15 @@ DEFAULT_CONFIG_TEMPLATE = Path("/usr/src/app/config.example.py")
 logger = logging.getLogger(__name__)
 
 
-def _load_config(path):
+def _load_config(path, attempts=3):
+    # The dashboard writes config.py under this lock, and so does a repair
+    # below: migrate and read it under it too, so neither a migration nor
+    # this read sees a write in progress.
+    with CONFIG_FILE_MUTEX:
+        return _load_config_locked(path, attempts)
+
+
+def _load_config_locked(path, attempts):
     try:
         migrated = migrate_config(path)
     except (ConfigMigrationError, OSError) as error:
@@ -49,7 +70,100 @@ def _load_config(path):
         ) from error
     if migrated_dashboard:
         logger.info("Migrated dashboard configuration into %s", path)
-    source = path.read_text(encoding="utf-8")
+    raw = path.read_bytes()
+    # Decoded as read_text() would, with universal newlines.
+    original_source = source = (
+        raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    )
+    # Each repair moves one import the config's own load showed is read
+    # before it runs, so there is at most one per name the migration imports.
+    moved: list[str] = []
+    while True:
+        if moved:
+            # Free the failed run's module and frames first (its functions
+            # and globals reference each other), so what it holds, such as an
+            # open file or a lock, is released before the config runs again.
+            gc.collect()
+        try:
+            module = _exec_config(path, source)
+            break
+        except NameError as error:
+            traceback = error.__traceback__
+            while traceback is not None and traceback.tb_next is not None:
+                traceback = traceback.tb_next
+            if traceback is None or traceback.tb_frame.f_code.co_filename != str(path):
+                raise
+            name: str = getattr(error, "name", None) or ""
+            # UnboundLocalError and an unset free variable come from a
+            # function's own binding, which a module import can't supply.
+            repaired = (
+                late_import_repair(original_source, [*moved, name], path.name)
+                if type(error) is NameError
+                and name
+                and name not in moved
+                and _reads_a_global(traceback, name)
+                else None
+            )
+            if repaired is None:
+                raise RuntimeError(
+                    f"Configuration error in {path}: {name or 'A name'} is used "
+                    "but not defined. Add or correct the required import."
+                ) from error
+            moved.append(name)
+            source = repaired
+            traceback = None
+    required = ("MINER_CONFIG", "STREAMERS", "MINE_CONFIG", "ANALYTICS_CONFIG")
+    missing = [name for name in required if not hasattr(module, name)]
+    if missing:
+        raise RuntimeError(f"Configuration is missing: {', '.join(missing)}")
+    # The bytes this module ran, so the watcher takes neither them nor the
+    # repair saved below for an edit, and still sees one saved meanwhile.
+    loaded_digest = hashlib.sha256(raw).digest()
+    if moved:
+        loaded_digest = _save_late_import_repair(
+            path, original_source, source, moved, loaded_digest
+        )
+        if loaded_digest is None:
+            # The file changed while it loaded: load the newer one instead,
+            # so the miner doesn't start with settings the file no longer has.
+            if attempts > 1:
+                # Release what the discarded run holds before the newer runs.
+                del module
+                gc.collect()
+                return _load_config_locked(path, attempts - 1)
+            raise RuntimeError(
+                f"{path} kept changing while it loaded. Start again once it is "
+                "saved."
+            )
+    module.__loaded_digest__ = loaded_digest
+    # Schema migration removes conventional password entries from disk. Keep
+    # the runtime guard for dynamically assembled dictionaries that cannot be
+    # rewritten safely without executing user configuration first.
+    if module.MINER_CONFIG.pop("password", None) is not None:
+        logger.warning(
+            "Removed obsolete Twitch password from MINER_CONFIG; "
+            "authentication uses the TV activation flow."
+        )
+    return module
+
+
+# The instructions that look a name up in the module (or a class body, then
+# the module); a module import supplies the name for these only.
+_GLOBAL_LOADS = frozenset({"LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS"})
+
+
+def _reads_a_global(traceback, name):
+    """Whether the NameError at traceback came from a module-level lookup
+    (in a function, a class body or the module), rather than an enclosing
+    function's variable that isn't set yet."""
+    code = traceback.tb_frame.f_code
+    for instruction in dis.get_instructions(code):
+        if instruction.offset == traceback.tb_lasti:
+            return instruction.opname in _GLOBAL_LOADS
+    return name not in code.co_freevars
+
+
+def _exec_config(path, source):
     module = types.ModuleType("twitch_miner_user_config")
     module.__file__ = str(path)
     # Configs generated before StreamerSource was added to the migration output
@@ -60,32 +174,82 @@ def _load_config(path):
         from TwitchChannelPointsMiner.classes.Settings import StreamerSource
 
         setattr(module, "StreamerSource", StreamerSource)
-    try:
-        exec(compile(source, str(path), "exec"), module.__dict__)
-    except NameError as error:
-        traceback = error.__traceback__
-        while traceback is not None and traceback.tb_next is not None:
-            traceback = traceback.tb_next
-        if traceback is None or traceback.tb_frame.f_code.co_filename != str(path):
-            raise
-        name = getattr(error, "name", None) or "A name"
-        raise RuntimeError(
-            f"Configuration error in {path}: {name} is used but not defined. "
-            "Add or correct the required import."
-        ) from error
-    required = ("MINER_CONFIG", "STREAMERS", "MINE_CONFIG", "ANALYTICS_CONFIG")
-    missing = [name for name in required if not hasattr(module, name)]
-    if missing:
-        raise RuntimeError(f"Configuration is missing: {', '.join(missing)}")
-    # Schema migration removes conventional password entries from disk. Keep
-    # the runtime guard for dynamically assembled dictionaries that cannot be
-    # rewritten safely without executing user configuration first.
-    if module.MINER_CONFIG.pop("password", None) is not None:
-        logger.warning(
-            "Removed obsolete Twitch password from MINER_CONFIG; "
-            "authentication uses the TV activation flow."
-        )
+    exec(compile(source, str(path), "exec"), module.__dict__)
     return module
+
+
+def _save_late_import_repair(path, original_source, source, moved, loaded_digest):
+    """Save the imports _load_config moved to the top of config.py.
+
+    Returns the digest of what config.py holds for the loaded module: the
+    saved repair, or loaded_digest when it wasn't saved. Returns None when
+    config.py no longer holds original_source, and leaves it as it is.
+    """
+    imports = "imports" if len(moved) > 1 else "import"
+    loaded = (
+        f"{path} used {', '.join(moved)} above the {imports} an earlier "
+        f"migration placed below that use, so loading it added the {imports} "
+        "at the top of the file. Its top-level code ran "
+        f"{len(moved) + 1} times while loading."
+    )
+    # Not config.py.v<N>.bak: the next schema upgrade keeps the repaired file
+    # under that name, and would refuse to replace a backup that differs.
+    backup = late_imports_backup(path)
+    changed = (
+        "%s The file changed while it loaded, so the repair wasn't saved and "
+        "the newer file is loaded instead."
+    )
+    try:
+        # The dashboard writes config.py under this lock. Hold it and save
+        # only over the text that was loaded, so a newer edit isn't lost.
+        with CONFIG_FILE_MUTEX:
+            if not reads_text(path, original_source):
+                logger.warning(changed, loaded)
+                return None
+            # Not in place when the file can't be replaced, as on a Docker
+            # bind mount of the file itself: a write that fails part way
+            # there could leave it damaged, while the repair runs anyway.
+            written = write_config(
+                path,
+                original_source,
+                source,
+                backup,
+                expected=original_source,
+                in_place=False,
+            )
+            # The late-imports backup holds the replaced text now. A copy of
+            # it a password removal kept gets the repair too, so the next
+            # schema upgrade can reuse it. When that fails, the copy stays:
+            # recovery can still use it, and the upgrade replaces it.
+            stale = update_current_version_backup(path, original_source, source)
+    except ConfigChangedError:
+        logger.warning(changed, loaded)
+        return None
+    except (ConfigMigrationError, OSError, ValueError) as error:
+        if not reads_text(path, original_source):
+            logger.warning(changed, loaded)
+            return None
+        logger.warning(
+            "%s This start uses the repaired copy, but it couldn't be saved "
+            "(%s): add the import near the top of %s yourself.",
+            loaded,
+            error,
+            path.name,
+        )
+        return loaded_digest
+    logger.warning("%s The original is kept as %s.", loaded, backup.name)
+    if stale is not None:
+        logger.warning(
+            "%s couldn't be updated with the repair, so it still holds the "
+            "text from before it, like %s. The next schema upgrade replaces "
+            "it while %s is kept.",
+            stale.name,
+            backup.name,
+            backup.name,
+        )
+    # What was saved, not what the file holds by now: an edit saved since
+    # hasn't been loaded.
+    return hashlib.sha256(written).digest()
 
 
 def _streamer_username(streamer):
@@ -126,7 +290,8 @@ def _streamer_settings_snapshot(streamer):
 def _watch_config(path, miner, initial_config, interval):
     from TwitchChannelPointsMiner.classes.Settings import Events
 
-    digest = _config_digest(path)
+    # What the initial load ran: an edit saved since then is still new.
+    digest = getattr(initial_config, "__loaded_digest__", None) or _config_digest(path)
     known_streamers = {
         _streamer_username(streamer) for streamer in initial_config.STREAMERS
     }
@@ -236,7 +401,7 @@ def _watch_config(path, miner, initial_config, interval):
                 )
             streamer_snapshot = updated_streamer_snapshot
             restart_snapshot = updated_restart_snapshot
-            digest = current_digest
+            digest = getattr(updated, "__loaded_digest__", None) or current_digest
             logger.info(
                 "Configuration reloaded from %s", path, extra={"emoji": ":repeat:"}
             )
@@ -300,11 +465,63 @@ def run_config(config, path, on_miner_ready=None):
     )
     watcher.start()
     miner.mine(config.STREAMERS, **config.MINE_CONFIG)
+    restarting = miner.twitch.restart_requested.is_set()
+    if restarting:
+        # While the log listener still runs: a claim finished meanwhile
+        # notifies, and problems stopping are logged.
+        _stop_drop_claims_before_restart(miner)
+        _stop_history_before_restart()
     # Flush queued notifications, such as the forced alert explaining why the
     # miner stopped or is restarting, before the process exits or is replaced.
     miner.queue_listener.stop()
-    if miner.twitch.restart_requested.is_set():
+    if restarting:
         restart_process()
+
+
+def _stop_drop_claims_before_restart(miner):
+    """Stop the drop claim threads, and wait for a claim Twitch is still
+    answering, before History's journal stops.
+
+    A requested restart skips the miner's worker shutdown, which does this
+    otherwise: a claim accepted after the journal stopped would be missing
+    from History, and ``os.execv`` would cut off one still being sent.
+    """
+
+    join_claims = getattr(miner.twitch, "join_drop_claim_workers", None)
+    if join_claims is None:
+        return
+    try:
+        still_running = join_claims(timeout=60)
+    except Exception:
+        logger.warning(
+            "Unable to stop the drop claim threads before restarting", exc_info=True
+        )
+        return
+    if still_running:
+        logger.warning(
+            "Drop claim threads did not stop before the restart: "
+            f"{', '.join(still_running)}"
+        )
+
+
+def _stop_history_before_restart():
+    """Stop History, then end the journal run, before the process is replaced.
+
+    A requested restart skips the miner's worker shutdown, and ``os.execv``
+    runs neither ``atexit`` callbacks nor ``finally`` blocks.  The workers
+    keep writing records while History finishes its import, so the run ends
+    only after it, right before the process is replaced; the next process
+    imports what was written meanwhile, ``run_end`` included.
+    """
+
+    try:
+        from TwitchChannelPointsMiner.history import stop_history, stop_journal
+
+        if stop_history(timeout=120) is False:
+            logger.warning("History did not finish importing before the restart")
+        stop_journal()
+    except Exception:
+        logger.warning("Unable to stop History before restarting", exc_info=True)
 
 
 def restart_process():
@@ -328,23 +545,36 @@ def restart_process():
     return os.execv(sys.executable, [sys.executable, "-u", *sys.orig_argv[1:]])
 
 
-def _run_legacy(runner, reason):
-    print(
-        f"CONFIGURATION UPDATE REQUIRED: {reason} The existing {runner} will "
-        "run unchanged. Mount a persistent config directory at "
-        "/usr/src/app/config and recreate the container.",
-        file=sys.stderr,
-        flush=True,
+def _legacy_runner_stop(message):
+    """Stop instead of starting. A legacy run.py is only converted to
+    config.py now; it is never run unchanged."""
+    raise RuntimeError(
+        f"CONFIGURATION UPDATE REQUIRED: {message} See "
+        "docs/migration.md#migrating-from-runpy."
     )
-    if not runner.is_file():
-        raise RuntimeError(f"Legacy runner not found: {runner}")
-    environment = os.environ.copy()
-    environment["TCPM_LEGACY_CONFIG_NOTICE"] = "1"
-    os.execve(
-        sys.executable,
-        [sys.executable, "-u", str(runner)],
-        environment,
+
+
+def _conversion_failed(runner, config_path, error):
+    message = (
+        f"Couldn't convert {runner} to {config_path}: {error}. run.py is no "
+        "longer run directly: correct it and start again, or write "
+        f"{config_path} yourself from config.example.py."
     )
+    backup = runner.with_name(runner.name + ".bak")
+    if not runner.exists() and backup.exists():
+        # The converter had already renamed the original. Put it back, so
+        # that correcting the error and starting again converts it again
+        # instead of finding neither file and creating a default config.
+        try:
+            backup.rename(runner)
+        except OSError:
+            message += (
+                f" Your original file is kept as {backup}: rename it back to "
+                f"{runner.name} before starting again."
+            )
+        else:
+            message += f" Your original file was restored as {runner}."
+    _legacy_runner_stop(message)
 
 
 def _create_default_config(config_path, template=None):
@@ -374,10 +604,35 @@ def main(argv=None, on_miner_ready=None):
     if not args.config_dir.is_dir():
         if args.convert_only:
             parser.error(f"configuration directory does not exist: {args.config_dir}")
-        return _run_legacy(args.legacy_runner, "The config directory is not mounted.")
+        if args.legacy_runner.is_file():
+            _legacy_runner_stop(
+                f"The config directory {args.config_dir} does not exist. Mount a "
+                "persistent config directory there (in Docker, "
+                "/usr/src/app/config) and start again: "
+                f"{args.legacy_runner} is then converted to config.py "
+                "automatically. run.py is no longer run directly."
+            )
+        _legacy_runner_stop(
+            f"The config directory {args.config_dir} does not exist. Create it "
+            "(in Docker, mount a persistent directory at /usr/src/app/config) "
+            "and start again."
+        )
 
     if not config_path.is_file():
         if not args.legacy_runner.is_file():
+            backup = args.legacy_runner.with_name(args.legacy_runner.name + ".bak")
+            converted_before = (args.config_dir / ".converted-from-run-py").is_file()
+            if backup.is_file() and not converted_before:
+                # A failed conversion that couldn't put the original back.
+                # Don't hide it behind a fresh default configuration. After
+                # a successful conversion the marker stays, so deleting
+                # config.py to reset it still creates a default one.
+                _legacy_runner_stop(
+                    f"{config_path} does not exist and {args.legacy_runner} is "
+                    f"missing, but {backup} exists. Rename {backup.name} back "
+                    f"to {args.legacy_runner.name} to convert it again, or "
+                    "delete the backup to start with a default configuration."
+                )
             try:
                 _create_default_config(config_path)
             except OSError as error:
@@ -392,22 +647,73 @@ def main(argv=None, on_miner_ready=None):
             )
             return 0
         if os.environ.get("TCPM_DISABLE_AUTO_CONVERSION") == "1":
-            return _run_legacy(args.legacy_runner, "Automatic conversion is disabled.")
+            _legacy_runner_stop(
+                f"{config_path} does not exist, and automatic conversion of "
+                f"{args.legacy_runner} is turned off "
+                "(TCPM_DISABLE_AUTO_CONVERSION=1). run.py is no longer run "
+                "directly: unset TCPM_DISABLE_AUTO_CONVERSION to convert it, or "
+                f"write {config_path} yourself from config.example.py."
+            )
+        runner_backup = args.legacy_runner.with_name(args.legacy_runner.name + ".bak")
+        if runner_backup.exists():
+            _legacy_runner_stop(
+                f"{config_path} does not exist and {args.legacy_runner} can't be "
+                f"converted because {runner_backup} already exists. Move or "
+                f"delete {runner_backup.name} and start again."
+            )
+        existing_backups = set(config_path.parent.glob(f"{config_path.name}.v*.bak"))
+        web_config = args.config_dir / WEB_CONFIG_FILENAME
+        had_web_config = web_config.is_file()
         try:
             convert_runner(args.legacy_runner, config_path)
             config = _load_config(config_path)
             print(f"Converted {args.legacy_runner} to {config_path}.", flush=True)
         except Exception as error:
+            # Loading moves web-config.json aside once it has been applied to
+            # config.py. config.py is deleted below, so put the dashboard
+            # settings back for the next attempt.
+            applied = web_config.with_name(f".{WEB_CONFIG_FILENAME}.migrated.bak")
+            if had_web_config and not web_config.exists() and applied.is_file():
+                try:
+                    applied.rename(web_config)
+                except OSError as restore_error:
+                    # config.py is deleted below, and the next conversion
+                    # ignores this hidden backup, so say where the settings are.
+                    print(
+                        f"WARNING: Unable to restore the dashboard settings from "
+                        f"{applied}: {restore_error}. Rename it back to "
+                        f"{web_config.name} before starting again, or those "
+                        "settings are lost.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            # _load_config keeps a schema backup of what it migrated. A
+            # leftover one would make the retry refuse to migrate.
+            created_backups = (
+                set(config_path.parent.glob(f"{config_path.name}.v*.bak"))
+                - existing_backups
+            )
             for incomplete in (
                 config_path,
                 args.config_dir / ".converted-from-run-py",
+                *created_backups,
             ):
                 try:
                     incomplete.unlink(missing_ok=True)
                 except OSError:
                     pass
-            return _run_legacy(args.legacy_runner, f"Conversion failed: {error}")
+            _conversion_failed(args.legacy_runner, config_path, error)
 
+    if args.legacy_runner.is_file():
+        # Only possible when run.py couldn't be renamed (a single-file bind
+        # mount or a read-only mount). It is never read again.
+        print(
+            f"WARNING: {args.legacy_runner} is ignored: settings are read from "
+            f"{config_path}. Edit {config_path.name} instead, and remove the "
+            f"{args.legacy_runner.name} mount.",
+            file=sys.stderr,
+            flush=True,
+        )
     if args.convert_only:
         return 0
     run_config(config or _load_config(config_path), config_path, on_miner_ready)
