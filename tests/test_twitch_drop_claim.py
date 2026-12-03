@@ -4968,15 +4968,24 @@ def test_drop_claim_event_starts_a_background_worker(monkeypatch):
         def start(self):
             pass
 
-    monkeypatch.setattr(drop_claims_module, "Thread", RecordingThread)
+    twitch_module = importlib.import_module("TwitchChannelPointsMiner.classes.Twitch")
+    # The claim thread is started through Twitch, so shutdown knows of it.
+    monkeypatch.setattr(twitch_module, "Thread", RecordingThread)
+    ran = []
+    monkeypatch.setattr(
+        drop_claims_module.DropClaims,
+        "_claim_drops_from_event_worker",
+        lambda self: ran.append("worker"),
+    )
     twitch = object.__new__(Twitch)
 
     twitch.claim_drops_from_event({"drop_instance_id": "instance-1"})
 
     assert len(started) == 1
-    target, _name, daemon = started[0]
-    assert target == twitch.drop_claims._claim_drops_from_event_worker
-    assert daemon is True
+    target, name, daemon = started[0]
+    assert (name, daemon) == ("Drop claim (PubSub)", True)
+    target()
+    assert ran == ["worker"]
 
 
 @pytest.mark.parametrize(

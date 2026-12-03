@@ -52,7 +52,10 @@ class DropInventory(object):
 
         return completed_ids
 
-    def completed_campaign_ids(self) -> set:
+    def completed_campaign_ids(self, watch_reward_ids=()) -> set:
+        """``watch_reward_ids`` holds the IDs of the stored reward campaigns
+        that watching earns: Twitch reports one as completed once any of its
+        groups is, so it is judged by its own drops instead."""
         inventory = self.inventory
         completed_ids = set()
 
@@ -60,7 +63,7 @@ class DropInventory(object):
             if not isinstance(completed_record, dict):
                 continue
             _, campaign_id = self.completed_record_campaign(completed_record)
-            if campaign_id is not None:
+            if campaign_id is not None and str(campaign_id) not in watch_reward_ids:
                 completed_ids.add(campaign_id)
 
         # Twitch can briefly leave a completed campaign in the in-progress
@@ -86,12 +89,12 @@ class DropInventory(object):
 
         return completed_ids
 
-    def reopened_campaign_ids(self) -> set:
+    def reopened_campaign_ids(self, watch_reward_ids=()) -> set:
         inventory = self.inventory
         # A campaign Twitch lists in progress with an unfinished drop has gained
         # work since it was marked completed, for example a new drop added to a
         # finished campaign. Completion that Twitch reports itself stays final.
-        completed_ids = self.completed_campaign_ids()
+        completed_ids = self.completed_campaign_ids(watch_reward_ids)
         reopened_ids = set()
         for campaign in inventory.get("dropCampaignsInProgress", []) or []:
             if not isinstance(campaign, dict):

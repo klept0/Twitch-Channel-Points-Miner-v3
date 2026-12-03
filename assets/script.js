@@ -323,6 +323,11 @@ $(document).ready(function () {
     // tab is Drops, hide Points only after chart initialization completes.
     chart.render().then(function () {
         chartRendered = true;
+        // A tab saved by an optional script (History) that did not load this
+        // time has no button or panel; open Points instead of nothing.
+        if (!document.getElementById('tab-' + savedDashboardTab)) {
+            savedDashboardTab = 'points';
+        }
         switchDashboardTab(savedDashboardTab);
     });
 
@@ -383,7 +388,9 @@ $(document).ready(function () {
     $('#logging-settings-form').submit(saveLoggingSettings);
     $('#update-settings-form').submit(saveUpdateSettings);
     $('#login-settings-form').submit(saveLoginSettings);
+    $('#history-settings-form').submit(saveHistorySettings);
     $('#update-check-startup-only').change(toggleUpdateInterval);
+    $('#restart-miner').on('click', restartMiner);
     $('#dismiss-update-banner').click(dismissUpdateBanner);
     $(document).keydown(function (event) {
         if (event.key === 'Escape') closeAnalyticsDeleteModal();
@@ -724,6 +731,13 @@ function confirmStreamerAnalyticsDeletion() {
     Promise.allSettled(deleteRequests).then(function (results) {
         var deletedStreamers = streamers.filter((_streamer, index) => results[index].status === 'fulfilled');
         var failedStreamers = streamers.filter((_streamer, index) => results[index].status === 'rejected');
+        if (deletedStreamers.length > 0) {
+            // The optional History tab shows these streamers' History, which
+            // the delete removed too.
+            window.dispatchEvent(new CustomEvent('analytics-streamers-deleted', {
+                detail: { streamers: deletedStreamers }
+            }));
+        }
 
         if (deletedStreamers.includes(currentStreamer)) {
             if (streamerRefreshTimeout) {
@@ -842,6 +856,10 @@ function renderNowWatching(entries) {
         } else if (entry.reason === 'drops' || entry.reason === 'badge') {
             var label2 = entry.reason === 'badge' ? 'Badge campaign' : 'Drops';
             line.text(`Currently watching ${entry.username} for ${label2}`);
+        } else if (entry.reason === 'streak') {
+            line.text(
+                `Currently watching ${entry.username} for watch streak (${entry.channel_points})`
+            );
         } else {
             line.text(
                 `Currently watching ${entry.username} for points (${entry.channel_points})`
@@ -1324,7 +1342,7 @@ function renderWebConfig(config) {
     $('#category-sort').val(config.category.sort);
     $('#category-refresh').val(config.category.refresh_interval_hours);
     $('#category-drops-enabled').prop('checked', config.category.drops_enabled);
-    renderSourceSettings(config.sources || {}, config.source_order || []);
+    renderSourceSettings(config, config.source_order || []);
     $('#category-drops-override-streamers').prop('checked', config.category_drops_override_streamers === true);
     $('#console-log-level').val(config.logging.console_level);
     $('#file-log-level').val(config.logging.file_level);
@@ -1334,6 +1352,7 @@ function renderWebConfig(config) {
     $('#update-check-interval').val(config.updates.interval_hours);
     $('#update-check-startup-only').prop('checked', config.updates.startup_only);
     $('#android-login-enabled').prop('checked', Boolean(config.login && config.login.android));
+    renderHistorySettings(config.history);
     toggleUpdateInterval();
     renderNotificationSettings(config);
 }
@@ -1389,10 +1408,22 @@ function renderConfiguredStreamers(streamers) {
             ['make_predictions', 'Predictions'],
             ['follow_raid', 'Follow raids'],
             ['claim_drops', 'Claim Drops'],
-            ['claim_moments', 'Claim moments']
+            ['claim_moments', 'Claim moments'],
+            ['streak_only', 'Streak only']
         ].forEach(function (setting) {
-            var label = $('<label>').addClass('checkbox config-checkbox').text(` ${setting[1]}`);
-            label.prepend($('<input>').attr('type', 'checkbox').attr('data-setting', setting[0]).prop('checked', settings[setting[0]] === true));
+            var value = settings[setting[0]];
+            var labelText = setting[1];
+            // streak_only may be an integer custom window in config.py. Show
+            // it as checked and keep the configured value for saveStreamerSettings.
+            if (setting[0] === 'streak_only' && Number.isInteger(value) && value > 0) {
+                labelText += ` (${value} min)`;
+            }
+            var label = $('<label>').addClass('checkbox config-checkbox').text(` ${labelText}`);
+            label.prepend($('<input>')
+                .attr('type', 'checkbox')
+                .attr('data-setting', setting[0])
+                .data('configured-value', value)
+                .prop('checked', setting[0] === 'streak_only' ? Boolean(value) : value === true));
             controls.append(label);
         });
         var chat = $('<select>').attr('data-setting', 'chat');
@@ -1474,8 +1505,13 @@ var SOURCE_LABELS = {
     wildcard_categories: 'Wildcard categories'
 };
 
-function renderSourceSettings(sources, sourceOrder) {
+function renderSourceSettings(config, sourceOrder) {
+    var editable = config.sources_editable !== false;
     var container = $('#source-settings-list').empty();
+    $('#source-settings-note').prop('hidden', editable);
+    // A save would write the switches' values over settings they can't show.
+    $('#source-settings-form button[type="submit"]').prop('disabled', !editable);
+    $('#category-drops-override-streamers').prop('disabled', !editable);
     if (!sourceSettingsSortable) {
         sourceSettingsSortable = makeSortable(container[0]);
     }
@@ -1484,7 +1520,11 @@ function renderSourceSettings(sources, sourceOrder) {
         var row = $('<div>').addClass('config-item config-source').attr('data-source-row', source);
         row.append($('<span>').addClass('drag-handle icon is-small').attr('aria-hidden', 'true').html('<i class="fas fa-grip-vertical"></i>'));
         var label = $('<label>').addClass('checkbox').text(` ${SOURCE_LABELS[source] || source}`);
-        label.prepend($('<input>').attr({ type: 'checkbox', 'data-source': source }).prop('checked', sources[source] === true));
+        var state = sourceSwitchState(source, config);
+        var input = $('<input>').attr({ type: 'checkbox', 'data-source': source })
+            .prop('checked', state.checked).prop('disabled', state.disabled);
+        if (state.title) label.attr('title', state.title);
+        label.prepend(input);
         row.append(label);
         container.append(row);
     });
@@ -1549,6 +1589,7 @@ function addWebConfigValue(kind, input) {
         data: JSON.stringify({ action: 'add', kind: kind, value: value })
     }).done(function (config) {
         renderWebConfig(config);
+        window.dispatchEvent(new CustomEvent('web-config-updated'));
         input.val('');
         showConfigMessage(`${value} was added. The miner will reload it shortly.`, false);
     }).fail(function (xhr) {
@@ -1568,6 +1609,7 @@ function updateWebConfig(payload, successMessage, button) {
         data: JSON.stringify(payload)
     }).done(function (config) {
         renderWebConfig(config);
+        window.dispatchEvent(new CustomEvent('web-config-updated'));
         showConfigMessage(successMessage, false);
     }).fail(function (xhr) {
         showConfigMessage(xhr.responseJSON && xhr.responseJSON.error
@@ -1589,7 +1631,20 @@ function saveStreamerSettings() {
     var pointsValue = item.find('[data-setting="points_limit"]').val();
     var settings = { points_limit: pointsValue === '' ? null : Number(pointsValue) };
     item.find('input[type="checkbox"][data-setting]').each(function () {
-        settings[$(this).data('setting')] = $(this).prop('checked');
+        var input = $(this);
+        var name = input.data('setting');
+        var configuredValue = input.data('configured-value');
+        var checked = input.prop('checked');
+        // An untouched integer streak_only keeps its custom window instead of
+        // being rewritten to true/false just because another setting changed.
+        if (name === 'streak_only'
+            && Number.isInteger(configuredValue)
+            && configuredValue > 0
+            && checked === Boolean(configuredValue)) {
+            settings[name] = configuredValue;
+        } else {
+            settings[name] = checked;
+        }
     });
     settings.chat = item.find('[data-setting="chat"]').val();
     var username = item.attr('data-username');
@@ -1610,10 +1665,188 @@ function saveCategorySettings(event) {
     }, 'Category settings were saved. Restart the miner to apply them.', button);
 }
 
+var RESTART_POLL_INTERVAL_MS = 2000;
+var RESTART_GIVE_UP_MS = 3 * 60 * 1000;
+
+// The miner process that sent this answer: its X-Miner-Instance header, or,
+// when a proxy dropped the header, the miner_instance in its JSON body (from the
+// /miner-instance probe or the restart request). The body may be parsed
+// already or still be text; text that isn't JSON (an empty body, a proxy's
+// HTML page) names no process. Null when neither names one.
+function minerInstanceOf(xhr, data) {
+    var instance = xhr && typeof xhr.getResponseHeader === 'function'
+        ? xhr.getResponseHeader('X-Miner-Instance')
+        : null;
+    if (instance) {
+        return instance;
+    }
+    if (typeof data === 'string') {
+        try {
+            data = JSON.parse(data);
+        } catch (e) {
+            return null;
+        }
+    }
+    // A key of our own: a proxy's JSON error (an RFC 9457 problem, say) can
+    // carry an "instance" of its own that names no miner process.
+    if (data && typeof data === 'object'
+        && typeof data.miner_instance === 'string' && data.miner_instance) {
+        return data.miner_instance;
+    }
+    return null;
+}
+
+// Whether a failed probe that named no miner process shows the miner gone,
+// rather than an error from a server that is still up or a probe that proves
+// nothing either way. It is gone when the connection failed outright (refused
+// or reset: jQuery reports status 0 with "error"), or when a proxy says it
+// couldn't reach its upstream (502, 503, 504, or Cloudflare's 520 to 524). A
+// timeout or an aborted probe doesn't count: the old process may just be slow
+// while it shuts down. Any other error (a 404 or 500, a proxy's 401) leaves
+// the old process possibly still running, and taking it as the restart would
+// reload the page before the restart lands.
+var PROXY_UPSTREAM_DOWN_STATUSES = [502, 503, 504, 520, 521, 522, 523, 524];
+
+function probeSawServerDown(xhr, textStatus) {
+    var status = xhr ? xhr.status : 0;
+    if (!status) {
+        return textStatus === 'error';
+    }
+    return PROXY_UPSTREAM_DOWN_STATUSES.indexOf(status) !== -1;
+}
+
+// Calls onBack once a new miner process answers, or onGiveUp after
+// RESTART_GIVE_UP_MS. Each process has its own instance ID, which it sends in
+// the X-Miner-Instance header of every response and in the body of
+// /miner-instance (served without authentication). Polling that until it names
+// a process other than previousInstance tells the new process from the old
+// one, which keeps answering until the restart lands. Only when an answer
+// names no process at all (neither header nor a readable body), or the page
+// doesn't know the old process, does the server going away and answering again
+// count as the restart instead. A restart that falls entirely between two
+// probes then goes unnoticed and the page gives up with a message, which is
+// safer than reloading while the old process is still running.
+function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
+    var started = Date.now();
+    var sawServerDown = false;
+    function schedule() {
+        if (Date.now() - started >= RESTART_GIVE_UP_MS) {
+            onGiveUp();
+            return;
+        }
+        setTimeout(poll, RESTART_POLL_INTERVAL_MS);
+    }
+    // Whether an answer from instance (null when it named no process) is the
+    // restart having landed. An answer from the old process shows it is
+    // still up, so any earlier sign of the server going away was something
+    // else, and a later answer that names no process must not count as the
+    // new one because of it. Without both names to compare, only an answer
+    // that succeeded after the server went away counts as it coming back.
+    function answeredBy(instance, succeeded) {
+        if (instance && previousInstance) {
+            if (instance === previousInstance) {
+                sawServerDown = false;
+                return false;
+            }
+            return true;
+        }
+        return succeeded && sawServerDown;
+    }
+    function poll() {
+        $.ajax({
+            url: typeof minerProbeUrl === 'undefined' ? './miner-instance' : minerProbeUrl,
+            method: 'GET',
+            // Read as text and parsed in minerInstanceOf: with 'json', a 2xx
+            // whose body isn't JSON (a proxy's page, an empty body) would
+            // land in fail() as a parse error, and a server that answers
+            // again after going away would never count as back.
+            dataType: 'text',
+            cache: false,
+            timeout: 5000
+        }).done(function (data, status, xhr) {
+            if (answeredBy(minerInstanceOf(xhr, data), true)) {
+                onBack();
+                return;
+            }
+            schedule();
+        }).fail(function (xhr, textStatus) {
+            // An error that names a miner process (a 403 from the new one,
+            // say) came from one that is running, so the server hasn't gone
+            // away; one that names no process may show it gone.
+            var instance = minerInstanceOf(xhr, xhr && xhr.responseText);
+            if (answeredBy(instance, false)) {
+                onBack();
+                return;
+            }
+            if (!instance && probeSawServerDown(xhr, textStatus)) {
+                sawServerDown = true;
+            }
+            schedule();
+        });
+    }
+    schedule();
+}
+
+function restartMiner() {
+    // acceptedBy is the instance that took the restart request, the one that
+    // is about to go away. Without it (no answer reached us) the page's own.
+    function restartRequested(acceptedBy) {
+        showConfigMessage('Restart requested. This page reloads when the miner is back.', false);
+        var servedBy = acceptedBy || (typeof minerInstance === 'undefined' ? null : minerInstance);
+        waitForMinerRestart(servedBy, function () {
+            location.reload();
+        }, function () {
+            // Giving up proves nothing either way: the miner may still be
+            // down, or back behind a proxy that hides which process answers.
+            $('#restart-miner').prop('disabled', false);
+            showConfigMessage('Could not confirm within 3 minutes that the miner restarted. Check its logs, then reload this page.', true);
+        });
+    }
+    showConfirmDialog({
+        title: 'Restart the miner?',
+        message: 'Settings that require a restart (per-streamer, constructor, analytics and most mining changes) take effect immediately after it. The dashboard will be briefly unavailable.',
+        confirmLabel: 'Restart',
+        onConfirm: function () {
+            var button = $('#restart-miner').prop('disabled', true);
+            $.ajax({
+                url: '/config/restart',
+                method: 'POST',
+                success: function (data, status, xhr) {
+                    restartRequested(minerInstanceOf(xhr, data));
+                },
+                error: function (xhr) {
+                    if (xhr.status === 0) {
+                        // No answer at all: the request may never have
+                        // reached the miner, or the response was lost after
+                        // it accepted the restart. Re-enabling the button
+                        // now could restart the new process a second time,
+                        // so first watch for a new instance, and only report
+                        // a failure if none shows up.
+                        showConfigMessage('No answer from the miner. Checking whether it is restarting...', false);
+                        waitForMinerRestart(typeof minerInstance === 'undefined' ? null : minerInstance, function () {
+                            location.reload();
+                        }, function () {
+                            button.prop('disabled', false);
+                            showConfigMessage('Could not confirm that the miner restarted: the restart may not have been requested. Check its logs or reload this page before trying again.', true);
+                        });
+                        return;
+                    }
+                    button.prop('disabled', false);
+                    showConfigMessage(xhr.responseJSON && xhr.responseJSON.error
+                        ? xhr.responseJSON.error : 'Unable to request a restart.', true);
+                }
+            });
+        }
+    });
+}
+
 function saveSourceSettings(event) {
     event.preventDefault();
-    var values = {};
-    $('[data-source]').each(function () { values[$(this).data('source')] = $(this).prop('checked'); });
+    // Read-only switches: a save would write over settings they can't show.
+    if (!$('#source-settings-note').prop('hidden')) return;
+    var values = sourceSaveValues($('[data-source]').map(function () {
+        return { source: $(this).data('source'), checked: $(this).prop('checked'), disabled: $(this).prop('disabled') };
+    }).get());
     var order = $('#source-settings-list .config-source').map(function () {
         return $(this).data('source-row');
     }).get();
@@ -1668,6 +1901,51 @@ function saveLoginSettings(event) {
         action: 'update_login',
         values: { android: $('#android-login-enabled').prop('checked') }
     }, 'Login settings were saved. Restart the miner to apply them.', button);
+}
+
+// The History settings as loaded (normalizeHistorySettings() in
+// history_settings.js); only the fields changed from these are saved.  null
+// until a config has rendered, so a save before that writes nothing.
+var loadedHistorySettings = null;
+
+function renderHistorySettings(history) {
+    loadedHistorySettings = normalizeHistorySettings(history);
+    var form = historySettingsForm(loadedHistorySettings);
+    $('#history-retention-days')
+        .val(form.retentionValue)
+        .attr('placeholder', form.retentionPlaceholder)
+        .attr('max', form.retentionMax === '' ? null : form.retentionMax);
+    $('#history-import-analytics')
+        .prop('checked', form.importChecked)
+        .prop('indeterminate', form.importIndeterminate);
+    $('#history-retention-override').text(form.note).toggle(Boolean(form.note));
+}
+
+function historySettingsFormValues() {
+    var importBox = $('#history-import-analytics');
+    return {
+        retention: $('#history-retention-days').val(),
+        importChecked: importBox.prop('checked'),
+        importIndeterminate: importBox.prop('indeterminate')
+    };
+}
+
+function saveHistorySettings(event) {
+    event.preventDefault();
+    var button = $(this).find('button[type="submit"]');
+    var values = historySettingsChanges(loadedHistorySettings, historySettingsFormValues());
+    if (values === null) {
+        showConfigMessage('The History settings have not loaded yet. Reload the page and try again.', true);
+        return;
+    }
+    if (!Object.keys(values).length) {
+        showConfigMessage('No History settings were changed.', false);
+        return;
+    }
+    updateWebConfig({
+        action: 'update_history',
+        values: values
+    }, 'History settings were saved. Restart the miner to apply them.', button);
 }
 
 function renderNotificationSettings(config) {

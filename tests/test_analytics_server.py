@@ -3,6 +3,9 @@ import errno
 import logging
 import os
 import re
+import sys
+import time
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +16,7 @@ from TwitchChannelPointsMiner.classes.AnalyticsServer import (
     AnalyticsServer,
     BUILD_COMMIT_ENV_VAR,
     MAX_LOG_TAIL_BYTES,
+    MINER_INSTANCE_HEADER,
     SHELL_BYPASS_COOKIE,
     SHELL_BYPASS_TOKEN_ENV_VAR,
     TTLResponseCache,
@@ -305,6 +309,267 @@ def test_config_endpoints_require_analytics_authentication():
     assert response.status_code == 403
     assert notification_response.status_code == 403
     assert "analytics username and password" in read_response.get_json()["error"]
+
+
+def test_analytics_beyond_localhost_requires_password_by_default():
+    with pytest.raises(ValueError, match="requires a password"):
+        AnalyticsServer(host="0.0.0.0", password=None)
+
+
+def test_trust_proxy_auth_allows_non_loopback_bind_without_password():
+    server = AnalyticsServer(host="0.0.0.0", password=None, trust_proxy_auth=True)
+
+    assert server.password is None
+    assert server.trust_proxy_auth is True
+
+
+def test_trust_proxy_auth_allows_config_endpoint_without_password(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(Settings, "config_path", str(tmp_path), raising=False)
+    monkeypatch.setitem(
+        __import__(
+            "TwitchChannelPointsMiner.classes.AnalyticsServer", fromlist=["web_config"]
+        ).web_config.__globals__,
+        "read_managed_web_config",
+        lambda _path: {"streamers": []},
+    )
+    server = AnalyticsServer(password=None, trust_proxy_auth=True)
+
+    response = server.app.test_client().get("/config")
+
+    assert response.status_code == 200
+    assert response.get_json() == {"streamers": []}
+
+
+def test_trust_proxy_auth_does_not_bypass_a_configured_password():
+    server = AnalyticsServer(username="user", password="secret", trust_proxy_auth=True)
+
+    response = server.app.test_client().get("/")
+
+    assert response.status_code == 401
+
+
+def test_trust_proxy_auth_loopback_bind_rejects_unlisted_host():
+    # trust_proxy_auth does not disable the loopback DNS-rebinding guard: a
+    # rebound page can't make its own Host header match an allowed name.
+    server = AnalyticsServer(host="127.0.0.1", password=None, trust_proxy_auth=True)
+
+    response = server.app.test_client().get(
+        "/__host_guard_probe__",
+        headers={
+            "Host": "evil.example:54455",
+            "Origin": "http://evil.example:54455",
+            "X-Forwarded-Host": "evil.example:54455",
+            "X-Forwarded-Proto": "http",
+            "X-Forwarded-For": "203.0.113.10",
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.get_json()["error"].startswith("Unrecognized Host header.")
+
+
+@pytest.mark.parametrize("trust_proxy_auth", [False, True])
+def test_allowed_hosts_accepts_traefik_external_host_on_loopback(trust_proxy_auth):
+    # Traefik keeps the browser's Host header, while Authelia is the only
+    # authentication layer. A loopback bind must accept the explicitly
+    # allowlisted host, with or without trust_proxy_auth.
+    server = AnalyticsServer(
+        host="127.0.0.1",
+        password=None,
+        trust_proxy_auth=trust_proxy_auth,
+        allowed_hosts=["Miner.Example.com:443"],
+    )
+
+    response = server.app.test_client().get(
+        "/__host_guard_probe__",
+        headers={
+            "Host": "miner.example.com",
+            "X-Forwarded-Host": "miner.example.com",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-For": "203.0.113.10",
+        },
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    "entry, expected",
+    [
+        ("miner.example.com", "miner.example.com"),
+        (" Miner.Example.com:8443 ", "miner.example.com"),
+        ("https://miner.example.com", "miner.example.com"),
+        ("HTTPS://Miner.Example.com:443/dashboard/", "miner.example.com"),
+        ("::1", "::1"),
+        ("[::1]:54455", "::1"),
+        ("2001:DB8::1", "2001:db8::1"),
+        ("192.0.2.10", "192.0.2.10"),
+        ("2001:db8:0:0:0:0:0:1", "2001:db8::1"),
+        ("https://münchen.example.com/", "xn--mnchen-3ya.example.com"),
+        ("https://faß.example/", "xn--fa-hia.example"),
+        ("https://m%C3%BCnchen.example.com/", "xn--mnchen-3ya.example.com"),
+        ("https://%6Diner.example.com/", "miner.example.com"),
+        ("https://miner\u3002example.com/", "miner.example.com"),
+        ("https://\uff4diner.example.com/", "miner.example.com"),
+        ("https://mi\u00adner.example/", "miner.example"),
+        ("https://mi\u200bner.example/", "miner.example"),
+        ("https://192.168.257/", "192.168.1.1"),
+        ("https://0300.0250.1.1/", "192.168.1.1"),
+        ("https://miner.example/path\\file", "miner.example"),
+        ("localhost.", "localhost."),
+        ("https://192.0.2.10./", "192.0.2.10"),
+        ("https://mi\u2061ner.example/", "miner.example"),
+        ("https://0x/", "0.0.0.0"),
+        ("https://0x.0x.0x.0x/", "0.0.0.0"),
+        ("https://0xc0.0xa8.0x101/", "192.168.1.1"),
+        ("https://\u03f2.example/", "xn--4xa.example"),
+        ("https://\u1fb2.example/", "xn--uxa303l.example"),
+    ],
+)
+def test_allowed_hosts_entries_normalize_to_the_host_name(entry, expected):
+    server = AnalyticsServer(host="127.0.0.1", password=None, allowed_hosts=[entry])
+
+    assert server.allowed_hosts == frozenset({expected})
+
+
+@pytest.mark.parametrize(
+    "entry, host_header",
+    [
+        ("2001:db8:0:0:0:0:0:1", "[2001:db8::1]:54455"),
+        ("2001:db8::1", "[2001:db8:0:0:0:0:0:1]"),
+        ("::ffff:192.0.2.10", "[::ffff:c000:20a]"),
+        ("https://münchen.example.com/", "xn--mnchen-3ya.example.com"),
+        ("https://m%C3%BCnchen.example.com/", "xn--mnchen-3ya.example.com"),
+        ("https://%6Diner.example.com/", "miner.example.com"),
+    ],
+)
+def test_allowed_hosts_entry_admits_the_host_a_client_sends(entry, host_header):
+    server = AnalyticsServer(
+        host="127.0.0.1",
+        password=None,
+        trust_proxy_auth=True,
+        allowed_hosts=[entry],
+    )
+    client = server.app.test_client()
+
+    response = client.get("/__host_guard_probe__", headers={"Host": host_header})
+
+    assert response.status_code == 404
+
+
+def test_allowed_hosts_entry_does_not_admit_the_idna_2003_spelling():
+    server = AnalyticsServer(
+        host="127.0.0.1",
+        password=None,
+        trust_proxy_auth=True,
+        allowed_hosts=["faß.example"],
+    )
+    client = server.app.test_client()
+
+    response = client.get("/__host_guard_probe__", headers={"Host": "fass.example"})
+
+    assert response.status_code == 403
+
+
+def test_allowed_hosts_warning_does_not_log_the_entry(caplog):
+    entry = "https://demo:dummy-password@[bad]/?api_key=dummy-api-key"
+    with caplog.at_level(logging.WARNING):
+        server = AnalyticsServer(host="127.0.0.1", password=None, allowed_hosts=[entry])
+
+    assert server.allowed_hosts == frozenset()
+    assert "allowed_hosts" in caplog.text
+    assert "dummy-password" not in caplog.text
+    assert "dummy-api-key" not in caplog.text
+
+
+@pytest.mark.parametrize("entry", ["https://faß.example/", "münchen.example.com"])
+def test_allowed_hosts_skips_non_ascii_names_without_the_idna_package(
+    entry, monkeypatch, caplog
+):
+    monkeypatch.setitem(sys.modules, "idna", None)
+
+    with caplog.at_level(logging.WARNING):
+        server = AnalyticsServer(host="127.0.0.1", password=None, allowed_hosts=[entry])
+
+    assert server.allowed_hosts == frozenset()
+    assert "allowed_hosts" in caplog.text
+
+
+def test_allowed_hosts_url_entry_admits_its_host_not_the_scheme():
+    # "https://miner.example.com" used to parse to the host name "https", so
+    # the real host got a 403.
+    server = AnalyticsServer(
+        host="127.0.0.1",
+        password=None,
+        trust_proxy_auth=True,
+        allowed_hosts=["https://miner.example.com"],
+    )
+    client = server.app.test_client()
+
+    allowed = client.get("/__host_guard_probe__", headers={"Host": "miner.example.com"})
+    rejected = client.get("/__host_guard_probe__", headers={"Host": "https"})
+
+    assert allowed.status_code == 404
+    assert rejected.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "",
+        "   ",
+        "https://",
+        "[not-an-ip]",
+        "https://miner.example.com\\@attacker.example/",
+        "https://miner example.com/",
+        "https://%FF.example/",
+        "miner example.com",
+        "https://miner%3A443.example/",
+    ],
+)
+def test_allowed_hosts_warns_about_and_skips_unusable_entries(entry, caplog):
+    with caplog.at_level(logging.WARNING):
+        server = AnalyticsServer(
+            host="127.0.0.1",
+            password=None,
+            allowed_hosts=[entry, "miner.example.com"],
+        )
+
+    assert server.allowed_hosts == frozenset({"miner.example.com"})
+    assert "allowed_hosts" in caplog.text
+    assert "entry 1 of" in caplog.text
+
+
+def test_trust_proxy_auth_rejects_cross_site_post():
+    server = AnalyticsServer(host="0.0.0.0", password=None, trust_proxy_auth=True)
+
+    response = server.app.test_client().post(
+        "/config/restart",
+        headers={"Host": "miner.example.com", "Origin": "https://evil.example"},
+    )
+
+    assert response.status_code == 403
+    assert response.get_json()["error"] == "Cross-site request rejected."
+
+
+def test_trust_proxy_auth_accepts_same_origin_traefik_post():
+    server = AnalyticsServer(host="0.0.0.0", password=None, trust_proxy_auth=True)
+
+    response = server.app.test_client().post(
+        "/config/restart",
+        headers={
+            "Host": "miner.example.com",
+            "Origin": "https://miner.example.com",
+            "X-Forwarded-Host": "miner.example.com",
+            "X-Forwarded-Proto": "https",
+        },
+    )
+
+    # No on_restart callback in this test: passing the cross-site and config
+    # gates is what matters, and the endpoint reports restart as unavailable.
+    assert response.status_code == 503
 
 
 def test_static_assets_are_served_without_authentication():
@@ -676,17 +941,28 @@ def test_filter_datas_filters_and_sorts_chart_records():
     assert [entry["x"] for entry in result["annotations"]] == [1500, 2500]
 
 
+# filter_datas reads its dates as local time. A date near 1970 makes CPython
+# look up a time before the epoch east of UTC, which Windows refuses (#405).
+FILTER_DAY = "2020-01-02"
+FILTER_DAY_START_MS = int(datetime(2020, 1, 2).timestamp() * 1000)
+FILTER_DAY_END_MS = int(datetime(2020, 1, 2, 23, 59, 59).timestamp() * 1000)
+
+
 def test_filter_datas_builds_no_stream_line_from_prior_balance():
     data = {
         "series": [
-            {"x": 1000, "y": 10, "z": "Watch"},
-            {"x": 2000, "y": 20, "z": "Watch"},
+            {"x": FILTER_DAY_START_MS - 2000, "y": 10, "z": "Watch"},
+            {"x": FILTER_DAY_START_MS - 1000, "y": 20, "z": "Watch"},
         ]
     }
 
-    result = filter_datas("1970-01-02", "1970-01-02", data)
+    result = filter_datas(FILTER_DAY, FILTER_DAY, data)
 
     assert [entry["y"] for entry in result["series"]] == [20, 20]
+    assert [entry["x"] for entry in result["series"]] == [
+        FILTER_DAY_START_MS,
+        FILTER_DAY_END_MS,
+    ]
     assert all(entry["z"] == "No Stream" for entry in result["series"])
 
 
@@ -709,9 +985,9 @@ def test_filter_datas_handles_non_dict_document():
 
 def test_filter_datas_defaults_missing_prior_balance_to_zero():
     result = filter_datas(
-        "1970-01-02",
-        "1970-01-02",
-        {"series": [{"x": 1000, "z": "Watch"}]},
+        FILTER_DAY,
+        FILTER_DAY,
+        {"series": [{"x": FILTER_DAY_START_MS - 1000, "z": "Watch"}]},
     )
 
     assert [entry["y"] for entry in result["series"]] == [0, 0]
@@ -719,16 +995,16 @@ def test_filter_datas_defaults_missing_prior_balance_to_zero():
 
 def test_filter_datas_ignores_malformed_numeric_fields():
     result = filter_datas(
-        "1970-01-02",
-        "1970-01-02",
+        FILTER_DAY,
+        FILTER_DAY,
         {
             "series": [
                 {"x": "bad", "y": 999},
-                {"x": 1000, "y": "bad"},
+                {"x": FILTER_DAY_START_MS - 1000, "y": "bad"},
             ],
             "annotations": [
                 {"x": "bad", "label": "invalid"},
-                {"x": 120000000, "label": "valid"},
+                {"x": FILTER_DAY_START_MS + 12 * 3600 * 1000, "label": "valid"},
             ],
         },
     )
@@ -779,6 +1055,11 @@ def test_now_watching_widget_jumps_to_drops_tab_on_click():
     # be wired to changeDropCategory(null), which would corrupt the saved
     # Drops-tab category selection.
     assert "&& entry.game)" in render_now_watching
+
+    # Pending watch streaks are reported separately from points so the widget
+    # names the reason the channel actually holds a watch slot.
+    assert "entry.reason === 'streak'" in render_now_watching
+    assert "for watch streak" in render_now_watching
 
     assert "function findDropCategoryForNowWatching(entry)" in script
     resolver = script.split("function findDropCategoryForNowWatching", 1)[1].split(
@@ -933,6 +1214,7 @@ def test_config_ui_exposes_requested_management_controls():
         "logging-settings-form",
         "update-settings-form",
         "notification-settings",
+        "restart-miner",
     ):
         assert f'id="{selector}"' in template
     for setting in (
@@ -943,6 +1225,7 @@ def test_config_ui_exposes_requested_management_controls():
         "claim_moments",
         "chat",
         "points_limit",
+        "streak_only",
     ):
         assert setting in script
     assert "reorder_categories" in script
@@ -963,6 +1246,68 @@ def test_config_ui_exposes_requested_management_controls():
     assert "/config/notifications/${encodeURIComponent(provider)}/test" in script
     assert "reorder_streamers" in script
     assert "Sortable.create" in script
+    assert "/config/restart" in script
+
+
+def test_config_restart_route_requests_miner_restart():
+    calls = []
+    server = AnalyticsServer(
+        username="user", password="secret", on_restart=lambda: calls.append(True)
+    )
+
+    response = server.app.test_client().post(
+        "/config/restart",
+        headers={"Authorization": "Basic dXNlcjpzZWNyZXQ="},
+    )
+
+    assert response.status_code == 202
+    # The page waits for a process other than the one named here, so the 202
+    # itself must carry it.
+    assert response.headers[MINER_INSTANCE_HEADER] == server.instance_id
+    # The request lands on a timer so the response flushes before the process
+    # is exec'd; wait out the grace period.
+    deadline = time.time() + 3
+    while not calls and time.time() < deadline:
+        time.sleep(0.05)
+    assert calls == [True]
+
+
+def test_config_restart_without_callback_reports_unavailable():
+    server = AnalyticsServer(username="user", password="secret")
+
+    response = server.app.test_client().post(
+        "/config/restart",
+        headers={"Authorization": "Basic dXNlcjpzZWNyZXQ="},
+    )
+
+    assert response.status_code == 503
+
+
+def test_config_restart_requires_authentication():
+    server = AnalyticsServer(password=None)
+
+    response = server.app.test_client().post("/config/restart")
+
+    assert response.status_code == 403
+
+
+def test_config_ui_preserves_an_integer_streak_only_window():
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "assets" / "script.js").read_text(encoding="utf-8")
+
+    render_streamers = script.split("function renderConfiguredStreamers", 1)[1].split(
+        "function renderConfiguredCategories", 1
+    )[0]
+    assert "Number.isInteger(value)" in render_streamers
+    assert ".data('configured-value', value)" in render_streamers
+    assert "(${value} min)" in render_streamers
+
+    save_streamer = script.split("function saveStreamerSettings", 1)[1].split(
+        "function saveCategorySettings", 1
+    )[0]
+    assert "Number.isInteger(configuredValue)" in save_streamer
+    assert "checked === Boolean(configuredValue)" in save_streamer
+    assert "settings[name] = configuredValue;" in save_streamer
 
 
 def test_web_config_lists_support_drag_and_drop_reordering():
@@ -1341,6 +1686,10 @@ def test_miner_passes_its_log_file_to_the_dashboard(monkeypatch):
             pass
 
     monkeypatch.setattr(server_module, "AnalyticsServer", FakeServer)
+    # analytics() also starts History, which would write a database.
+    monkeypatch.setattr(
+        "TwitchChannelPointsMiner.history.start_history", lambda *a, **k: None
+    )
     monkeypatch.setattr(Settings, "enable_analytics", True, raising=False)
     miner = object.__new__(TwitchChannelPointsMiner)
     miner.username = "someone"
@@ -1349,3 +1698,95 @@ def test_miner_passes_its_log_file_to_the_dashboard(monkeypatch):
     miner.analytics()
 
     assert created[0]["logs_file"] == "/logs/someone.20260101-120000.log"
+
+
+def test_analytics_delete_keeps_the_file_when_history_cannot_be_cleared(
+    monkeypatch, tmp_path
+):
+    import TwitchChannelPointsMiner.history as history_module
+    from TwitchChannelPointsMiner.classes import AnalyticsServer as server_module
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+    (tmp_path / "alice.json").write_text("{}", encoding="utf-8")
+
+    def locked(streamer, **kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(history_module, "delete_streamer_history", locked)
+    response = server_module.delete_streamer_analytics("alice")
+
+    assert response.status_code == 503
+    assert (tmp_path / "alice.json").exists()
+
+    deleted = []
+    monkeypatch.setattr(
+        history_module,
+        "delete_streamer_history",
+        lambda streamer, remove_source=None, **kwargs: (
+            deleted.append(streamer),
+            remove_source(),
+        ),
+    )
+    response = server_module.delete_streamer_analytics("alice")
+
+    assert response.status_code == 204
+    assert deleted == ["alice"]
+    assert not (tmp_path / "alice.json").exists()
+
+
+def test_analytics_delete_clears_history_written_before_it(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from TwitchChannelPointsMiner.classes import AnalyticsServer as server_module
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+    from TwitchChannelPointsMiner.history.importer import JournalImporter
+    from TwitchChannelPointsMiner.history.journal import Journal
+    from TwitchChannelPointsMiner.history.store import HistoryStore
+
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+    (tmp_path / "alice.json").write_text("{}", encoding="utf-8")
+    journal = Journal()
+    journal.start(str(tmp_path / "history"))
+    alice = SimpleNamespace(
+        username="alice",
+        explicitly_configured=True,
+        stream=SimpleNamespace(broadcast_id="b1"),
+    )
+    journal.record_spend(alice, "goal", 100, "goal:1")
+    journal.stop()
+    store = HistoryStore(str(tmp_path / "history.sqlite3"))
+    store.initialize()
+
+    response = server_module.delete_streamer_analytics("alice")
+
+    assert response.status_code == 204
+    assert not (tmp_path / "alice.json").exists()
+    # The spend was journalled before the delete but not imported yet.
+    JournalImporter(store, str(tmp_path / "history")).poll()
+    assert store.streamers(days=3650) == []
+
+
+def test_analytics_delete_keeps_the_file_when_history_cannot_load(
+    monkeypatch, tmp_path
+):
+    import sys
+
+    from TwitchChannelPointsMiner.classes import AnalyticsServer as server_module
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+    (tmp_path / "alice.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "history.sqlite3").write_bytes(b"")
+    # The History package cannot be imported (for example, no sqlite3).
+    monkeypatch.setitem(sys.modules, "TwitchChannelPointsMiner.history", None)
+
+    response = server_module.delete_streamer_analytics("alice")
+
+    assert response.status_code == 503
+    assert (tmp_path / "alice.json").exists()
+
+    (tmp_path / "history.sqlite3").unlink()
+    response = server_module.delete_streamer_analytics("alice")
+    assert response.status_code == 204
+    assert not (tmp_path / "alice.json").exists()

@@ -1,9 +1,12 @@
 import json
+import os
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+from TwitchChannelPointsMiner.classes.entities.Message import Message
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
 
 POOL_MODULE = "TwitchChannelPointsMiner.classes.WebSocketsPool"
@@ -109,6 +112,136 @@ def test_on_message_keeps_its_streamer_when_the_list_changes_mid_message(
     assert target.calls == ["set_offline"]
     assert first.calls == []
     logger.error.assert_not_called()
+
+
+def test_stream_down_is_applied_under_the_channel_state_lock(logger):
+    # A refresh applies its reply under the same lock, so the two never
+    # interleave.
+    import threading
+
+    from TwitchChannelPointsMiner.classes.entities.Streamer import streamer_state_lock
+
+    target = FakeStreamer("lock-target", "2")
+    held = []
+
+    def probe():
+        acquired = streamer_state_lock("lock-target").acquire(blocking=False)
+        if acquired:
+            streamer_state_lock("lock-target").release()
+        held.append(not acquired)
+
+    def set_offline():
+        thread = threading.Thread(target=probe)
+        thread.start()
+        thread.join(timeout=5)
+        target.calls.append("set_offline")
+
+    target.set_offline = set_offline
+
+    WebSocketsPool.on_message(
+        _websocket([target]),
+        _pubsub("video-playback-by-id", "2", {"type": "stream-down"}),
+    )
+
+    assert target.calls == ["set_offline"]
+    assert held == [True]
+
+
+@pytest.mark.parametrize(
+    ("online_at", "expected_calls", "expected_refreshes"),
+    [
+        pytest.param(1700000000.0 + 30, [], 1, id="sent-before-online"),
+        # Within two minutes either way, the two clocks can't tell: rechecked.
+        pytest.param(1700000000.0 - 90, [], 1, id="within-the-clock-margin"),
+        pytest.param(1700000000.0 - 3 * 60, ["set_offline"], 0, id="sent-after-online"),
+        pytest.param(0, ["set_offline"], 0, id="online-time-unknown"),
+    ],
+)
+def test_stream_down_sent_before_the_streamer_went_online_is_rechecked(
+    logger, online_at, expected_calls, expected_refreshes
+):
+    # A's stream-down was delayed (or sent while the refresh that found B
+    # was in flight). It may not be B's, so B isn't ended on it: the next
+    # online check asks Twitch.
+    from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
+
+    target = FakeStreamer("predates-target", "2")
+    target.online_at = online_at
+    target.sent_before_online = lambda sent_at: Streamer.sent_before_online(
+        target, sent_at
+    )
+    refreshes = []
+    target.stream = SimpleNamespace(request_refresh=lambda: refreshes.append(1))
+
+    WebSocketsPool.on_message(
+        _websocket([target]),
+        _pubsub("video-playback-by-id", "2", {"type": "stream-down"}),
+    )
+
+    assert target.calls == expected_calls
+    assert len(refreshes) == expected_refreshes
+    logger.error.assert_not_called()
+
+
+@pytest.fixture
+def host_not_on_utc():
+    """Run with the host's local time away from UTC, where time.tzset()
+    exists (not on Windows)."""
+    if not hasattr(time, "tzset"):
+        yield
+        return
+    previous = os.environ.get("TZ")
+    os.environ["TZ"] = "America/New_York"
+    time.tzset()
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous
+        time.tzset()
+
+
+@pytest.mark.parametrize(
+    "timestamp",
+    [
+        pytest.param("2023-11-14T22:13:20.000000Z", id="utc"),
+        pytest.param("2023-11-14T23:13:20+01:00", id="offset"),
+        # Read as UTC, not as the host's local time.
+        pytest.param("2023-11-14T22:13:20", id="no-offset"),
+    ],
+)
+def test_points_earned_passes_twitch_send_time_with_the_award(
+    logger, monkeypatch, host_not_on_utc, timestamp
+):
+    # The award's send time tells a late award for an earlier broadcast
+    # from one for the broadcast now online.
+    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", False)
+    monkeypatch.setattr(f"{POOL_MODULE}.is_drop_discovered", lambda streamer: False)
+    target = FakeStreamer("award-target", "2")
+    awards = []
+    target.update_history = lambda *args, **kwargs: awards.append((args, kwargs))
+
+    WebSocketsPool.on_message(
+        _websocket([target]),
+        _pubsub(
+            "community-points-user-v1",
+            "2",
+            {
+                "type": "points-earned",
+                "data": {
+                    "timestamp": timestamp,
+                    "balance": {"balance": 1450, "channel_id": "2"},
+                    "point_gain": {"total_points": 450, "reason_code": "WATCH_STREAK"},
+                },
+            },
+        ),
+    )
+
+    assert awards == [
+        (("WATCH_STREAK", 450), {"awarded_at": 1700000000.0}),
+    ]
 
 
 GOAL = {
@@ -256,6 +389,9 @@ def test_on_message_records_a_prediction_result_for_its_streamer_after_the_list_
     }
     event_prediction.bet.get_decision.return_value = {"title": "A", "color": "BLUE"}
     event_prediction.bet.decision = {"choice": "A"}
+    # Reported on this thread: no bet request of the miner's is waiting.
+    event_prediction.miner_bet_pending.return_value = False
+    event_prediction.placed_choice.return_value = None
     target = FakeStreamer("target", "1")
     other = FakeStreamer("other", "2")
     streamers = ReorderedAfterLookup([target, other])
@@ -377,6 +513,161 @@ def test_on_message_hands_a_duplicate_drop_claim_over_once():
     WebSocketsPool.on_message(websocket, message)
 
     websocket.twitch.claim_drops_from_event.assert_called_once()
+
+
+DROP_EVENT_HANDLERS = [
+    pytest.param("drop-progress", "record_drop_progress_event", id="progress"),
+    pytest.param("drop-claim", "claim_drops_from_event", id="claim"),
+]
+
+
+def _drop_event_data(drop_id):
+    return {
+        "drop_instance_id": f"instance-{drop_id}",
+        "drop_id": drop_id,
+        "channel_id": "2",
+        "current_progress_min": 5,
+        "required_progress_min": 60,
+        "timestamp": "2026-11-06T12:00:00Z",
+    }
+
+
+@pytest.mark.parametrize("message_type, handler", DROP_EVENT_HANDLERS)
+def test_on_message_hands_over_events_for_two_drops_sent_together(
+    message_type, handler
+):
+    # user-drop-events are per user: two drops' events can share the type,
+    # the channel and the timestamp.
+    websocket = _websocket([FakeStreamer("target", "2")])
+
+    for drop_id in ("drop-1", "drop-2"):
+        WebSocketsPool.on_message(
+            websocket, _user_drop_event(message_type, _drop_event_data(drop_id))
+        )
+
+    assert [
+        call.args[0]["drop_id"]
+        for call in getattr(websocket.twitch, handler).call_args_list
+    ] == ["drop-1", "drop-2"]
+
+
+@pytest.mark.parametrize("message_type, handler", DROP_EVENT_HANDLERS)
+def test_on_message_hands_over_a_repeated_drop_event_once(message_type, handler):
+    websocket = _websocket([FakeStreamer("target", "2")])
+    message = _user_drop_event(message_type, _drop_event_data("drop-1"))
+
+    WebSocketsPool.on_message(websocket, message)
+    WebSocketsPool.on_message(websocket, message)
+
+    getattr(websocket.twitch, handler).assert_called_once()
+
+
+@pytest.mark.parametrize("message_type, handler", DROP_EVENT_HANDLERS)
+@pytest.mark.parametrize(
+    "missing_drop_id",
+    [
+        pytest.param({}, id="no-drop-id"),
+        pytest.param({"drop_id": None}, id="null-drop-id"),
+        pytest.param({"drop_id": "  "}, id="blank-drop-id"),
+    ],
+)
+def test_on_message_tells_drops_apart_by_instance_without_a_drop_id(
+    message_type, handler, missing_drop_id
+):
+    websocket = _websocket([FakeStreamer("target", "2")])
+
+    for instance in ("instance-1", "instance-2", "instance-2"):
+        data = {**_drop_event_data("drop-1"), "drop_instance_id": instance}
+        del data["drop_id"]
+        WebSocketsPool.on_message(
+            websocket, _user_drop_event(message_type, {**data, **missing_drop_id})
+        )
+
+    assert [
+        call.args[0]["drop_instance_id"]
+        for call in getattr(websocket.twitch, handler).call_args_list
+    ] == ["instance-1", "instance-2"]
+
+
+@pytest.mark.parametrize("message_type, handler", DROP_EVENT_HANDLERS)
+@pytest.mark.parametrize(
+    "drop_id, instance",
+    [
+        pytest.param("instance:abc", "abc", id="colon-prefix"),
+        pytest.param("instance.abc", "abc", id="dot-prefix"),
+    ],
+)
+def test_on_message_keeps_a_drop_id_apart_from_an_instance_id(
+    message_type, handler, drop_id, instance
+):
+    websocket = _websocket([FakeStreamer("target", "2")])
+    by_drop = _drop_event_data(drop_id)
+    by_instance = {**_drop_event_data("unused"), "drop_instance_id": instance}
+    del by_instance["drop_id"]
+
+    for data in (by_drop, by_instance, by_instance):
+        WebSocketsPool.on_message(websocket, _user_drop_event(message_type, data))
+
+    assert [
+        call.args[0] for call in getattr(websocket.twitch, handler).call_args_list
+    ] == [by_drop, by_instance]
+
+
+@pytest.mark.parametrize("message_type, handler", DROP_EVENT_HANDLERS)
+@pytest.mark.parametrize("field", ["drop_id", "drop_instance_id"])
+def test_on_message_tells_drops_apart_by_a_numeric_id(message_type, handler, field):
+    websocket = _websocket([FakeStreamer("target", "2")])
+    for value in (101, 102, 102):
+        data = _drop_event_data("unused")
+        del data["drop_id"]
+        data[field] = value
+        WebSocketsPool.on_message(websocket, _user_drop_event(message_type, data))
+
+    assert [
+        call.args[0][field]
+        for call in getattr(websocket.twitch, handler).call_args_list
+    ] == [101, 102]
+
+
+@pytest.mark.parametrize(
+    "value, suffix",
+    [
+        pytest.param(7, ".drop:7", id="int"),
+        pytest.param(" abc ", ".drop:abc", id="padded-string"),
+        pytest.param(True, "", id="bool"),
+        pytest.param(1.5, "", id="float"),
+        pytest.param(["abc"], "", id="list"),
+        pytest.param({"id": "abc"}, "", id="dict"),
+        pytest.param("", "", id="empty"),
+    ],
+)
+def test_message_identifier_uses_only_a_string_or_integer_drop_id(value, suffix):
+    data = {"drop_id": value, "channel_id": "2", "timestamp": "2026-11-06T12:00:00Z"}
+    message = Message(
+        {
+            "topic": "user-drop-events.1",
+            "message": json.dumps({"type": "drop-progress", "data": data}),
+        }
+    )
+
+    assert message.identifier == f"drop-progress.user-drop-events.2{suffix}"
+
+
+def test_message_identifier_uses_the_instance_when_the_drop_id_is_unusable():
+    data = {
+        "drop_id": True,
+        "drop_instance_id": 9,
+        "channel_id": "2",
+        "timestamp": "2026-11-06T12:00:00Z",
+    }
+    message = Message(
+        {
+            "topic": "user-drop-events.1",
+            "message": json.dumps({"type": "drop-claim", "data": data}),
+        }
+    )
+
+    assert message.identifier == "drop-claim.user-drop-events.2.instance:9"
 
 
 def test_on_message_does_not_claim_on_drop_progress():

@@ -38,7 +38,7 @@ def _selector(drop_streamers=(), points_limit_reached=(), **state):
         has_reached_points_limit=(
             lambda streamer: streamer.username in points_limit_reached
         ),
-        has_pending_watch_streak=lambda streamer, now: False,
+        has_pending_watch_streak=lambda streamer: False,
         in_progress_drop_needs=lambda game_slug, username: None,
         slugify=_slugify,
         **state,

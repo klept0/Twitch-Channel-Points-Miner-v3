@@ -111,6 +111,7 @@
         }
     </script>
     <link href="{{url_for('static', filename='style.css', v=assetVersion)}}" rel="stylesheet" />
+    <link href="{{url_for('static', filename='history.css', v=assetVersion)}}" rel="stylesheet" />
 
 </head>
 
@@ -174,6 +175,13 @@
                     rel="noopener noreferrer">
                                 <img alt="GitHub last commit"
                                     src="https://img.shields.io/github/last-commit/zarmstrong/Twitch-Channel-Points-Miner-v3" /></a>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td><a href="https://discord.gg/wXKrbREK2q" target="_blank"
+                    rel="noopener noreferrer">
+                                <img alt="Discord"
+                                    src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?style=flat&amp;logo=discord&amp;logoColor=white" /></a>
                         </td>
                     </tr>
                 </table>
@@ -375,8 +383,9 @@
                 <div class="column">
                     <div class="box config-box">
                         <h3 class="title is-5">Stream sources</h3>
-                        <p class="config-help">Choose which discovery sources are active after restart. Drag to reorder; order sets which source wins a watch slot first.</p>
+                        <p class="config-help">Choose which discovery sources are active after restart. Drag to reorder; order sets which source wins a watch slot first. Explicit streamers and Categories are always on while config.py lists any.</p>
                         <form id="source-settings-form" class="config-toggle-grid">
+                            <p id="source-settings-note" class="config-help" hidden>config.py sets streamer_source_priority or a source's MINE_CONFIG setting in a way these switches can't read, or uses or replaces MINER_CONFIG or MINE_CONFIG after building it, so they may not show what the miner mines. Edit them in config.py.</p>
                             <div id="source-settings-list" class="config-items"></div>
                             <label class="checkbox config-checkbox" title="Twitch counts Drops progress on only one channel at a time, so only one Drops stream is watched.">
                                 <input id="category-drops-override-streamers" type="checkbox"> Category Drops override explicit/followed streamer Drops for games not in my category list
@@ -429,11 +438,32 @@
                 </form>
             </div>
             <div class="box config-box">
+                <h3 class="title is-5">History</h3>
+                <p class="config-help">How long the History tab keeps raw rows, and whether it imports the points and predictions in the analytics data from before History existed. Daily totals are always kept. Changes take effect after a restart.</p>
+                <form id="history-settings-form" class="config-settings-grid">
+                    <label class="label">Keep raw rows (days, 0 = forever)
+                        <input id="history-retention-days" class="input" type="number" min="0" step="1">
+                    </label>
+                    <label class="checkbox config-checkbox"><input id="history-import-analytics" type="checkbox"> Import existing analytics data automatically</label>
+                    <button class="button is-link" type="submit">Save History settings</button>
+                </form>
+                <p id="history-retention-override" class="config-help" style="display: none;"></p>
+                <div class="history-import-control">
+                    <p id="history-import-status" class="config-help"></p>
+                    <button id="history-import-button" class="button is-info" type="button" style="display: none;">Import existing analytics data</button>
+                </div>
+            </div>
+            <div class="box config-box">
                 <h3 class="title is-5">Notifications</h3>
                 <p class="config-help">Credentials are write-only. Saved credentials are shown only as “configured” and are never sent to the browser. Notification changes require a restart.</p>
                 <div id="notification-settings" class="notification-settings"></div>
             </div>
             <p class="config-reload-note">Dashboard changes are written directly to <code>config.py</code>. Streamer additions/removals and category list changes reload automatically; other settings take effect after restart.</p>
+            <div class="box config-box">
+                <h3 class="title is-5">Restart the miner</h3>
+                <p class="config-help">Applies settings that need a restart (per-streamer, constructor, analytics and most mining changes).</p>
+                <button id="restart-miner" class="button is-warning" type="button">Restart now</button>
+            </div>
         </div>
 
         <div id="logs-panel" style="display: none;">
@@ -520,9 +550,14 @@
     var logPollInterval = parseInt("{{ logPollInterval }}");
     var dateFormat = {{ dateFormat | tojson }};
     var updateDismissalCookie = {{ updateDismissalCookie | tojson }};
+    var minerInstance = {{ minerInstance | tojson }};
+    var minerProbeUrl = {{ url_for('miner_instance') | tojson }};
 </script>
 <script type="text/javascript" src="{{url_for('static', filename='tail_buffer.js', v=assetVersion)}}"></script>
+<script type="text/javascript" src="{{url_for('static', filename='history_settings.js', v=assetVersion)}}"></script>
+<script type="text/javascript" src="{{url_for('static', filename='source_settings.js', v=assetVersion)}}"></script>
 <script type="text/javascript" src="{{url_for('static', filename='script.js', v=assetVersion)}}"></script>
+<script type="text/javascript" src="{{url_for('static', filename='history.js', v=assetVersion)}}"></script>
 <script>
     if (typeof window.jQuery === 'undefined' || typeof window.ApexCharts === 'undefined') {
         var missingDependencies = [];

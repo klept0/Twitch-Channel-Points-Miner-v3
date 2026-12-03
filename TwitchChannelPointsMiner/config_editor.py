@@ -3,9 +3,13 @@
 """Source-preserving edits for dashboard-managed Python configuration."""
 
 import ast
+import codecs
+import collections
+import contextlib
 import errno
-import io
+import functools
 import json
+import logging
 import os
 import re
 import stat
@@ -13,7 +17,7 @@ import tempfile
 import threading
 import tokenize
 from pathlib import Path
-from typing import Any, Literal, TypedDict, get_args
+from typing import Any, Literal, TypedDict, cast, get_args
 
 
 class NotificationSchema(TypedDict):
@@ -68,6 +72,15 @@ class LoginOptions(TypedDict):
     android: bool
 
 
+class HistoryOptions(TypedDict):
+    # None when config.py holds a value the dashboard can't evaluate.
+    retention_days: Any
+    import_analytics: bool | None
+    retention_env_override: int | None
+    retention_env_ignored: bool
+    retention_max_days: int
+
+
 class WebConfig(TypedDict):
     """What read_managed_web_config() returns to the dashboard's Config tab."""
 
@@ -78,10 +91,18 @@ class WebConfig(TypedDict):
     # Whether each streamer source is enabled, by dashboard name.
     sources: dict[str, bool]
     source_order: list[str]
+    # Whether the dashboard can save the source switches at all.
+    sources_editable: bool
+    always_on_sources: list[str]
+    # Switches that can't be turned on until config.py changes.
+    locked_sources: list[str]
+    # Whether Followers runs while a non-empty priority list leaves it out.
+    followers_without_watch_streaks: bool
     category_drops_override_streamers: bool
     logging: LoggingOptions
     updates: UpdateOptions
     login: LoginOptions
+    history: HistoryOptions
     notifications: dict[str, NotificationState]
     notification_schemas: dict[str, "NotificationSchema"]
     notification_event_options: list[str]
@@ -99,11 +120,37 @@ WebConfigAction = Literal[
     "update_logging",
     "update_updates",
     "update_login",
+    "update_history",
     "update_notification",
 ]
 WEB_CONFIG_ACTIONS = frozenset(get_args(WebConfigAction))
 
-CONFIG_FILE_MUTEX = threading.Lock()
+from TwitchChannelPointsMiner.config_migration import (
+    import_binding,
+    module_header_end,
+    rebound_names,
+)
+from TwitchChannelPointsMiner.history import (
+    DEFAULT_RETENTION_DAYS,
+    RETENTION_ENV_VAR,
+    parse_retention_days,
+)
+
+logger = logging.getLogger(__name__)
+
+# Held by every public writer of config.py for its whole read-modify-write,
+# so one can't write over another's change with an older copy. Reentrant:
+# update_managed_web_config runs migrate_web_config while holding it.
+CONFIG_FILE_MUTEX = threading.RLock()
+# The config.py bytes of the edit this thread has open (see _config_edit).
+_STAGED_CONFIG = threading.local()
+# History's own default and variable name, so the box shows what it reads.
+HISTORY_RETENTION_DEFAULT = DEFAULT_RETENTION_DAYS
+HISTORY_RETENTION_ENV_VAR = RETENTION_ENV_VAR
+# The most the Config tab saves for History's retention (0 keeps raw rows
+# forever); the cap catches typos.  A larger value set in config.py is shown
+# but can't be typed in the box.
+HISTORY_RETENTION_MAX_DAYS = 36500
 STREAMER_RE = re.compile(r"^[A-Za-z0-9_]{1,25}$")
 WEB_CONFIG_FILENAME = "web-config.json"
 STREAMER_SETTING_DEFAULTS = {
@@ -114,6 +161,7 @@ STREAMER_SETTING_DEFAULTS = {
     "claim_moments": True,
     "chat": "ONLINE",
     "points_limit": None,
+    "streak_only": False,
 }
 STREAMER_SETTING_NAMES = set(STREAMER_SETTING_DEFAULTS)
 CATEGORY_SORTS = {
@@ -136,6 +184,35 @@ SOURCE_ENUM_BY_NAME = {
     "categories": "CATEGORIES",
     "badges": "BADGES",
     "wildcard_categories": "WILDCARD_CATEGORIES",
+}
+# Sources the miner runs whatever the priority list says: it adds a source the
+# list leaves out back to the end, and has no other switch for these two. The
+# dashboard shows them on and keeps them in the list it writes.
+ALWAYS_ON_SOURCES = ("streamers", "categories")
+# The MINE_CONFIG keys a stream source save writes: the Followers, Badges and
+# Wildcard switches, then the Category Drops override.
+SOURCE_FLAG_KEYS = (
+    "followers",
+    "auto_mine_badge_drops",
+    "wildcard_categories",
+    "category_drops_override_streamers",
+)
+# Sources that find nothing while another MINE_CONFIG setting is off: the
+# setting, its default, and what the dashboard says about it. Badge campaigns
+# are found only by the badge catalog's worker, and wildcard categories only
+# by the Drops-only channels pass.
+SOURCE_PREREQUISITES = {
+    "badges": (
+        "drop_badge_catalog",
+        True,
+        "Badge campaigns need MINE_CONFIG['drop_badge_catalog'] set to True.",
+    ),
+    "wildcard_categories": (
+        "category_drops_enabled",
+        True,
+        "Wildcard categories need MINE_CONFIG['category_drops_enabled'] "
+        "set to True.",
+    ),
 }
 DEFAULT_SOURCE_ORDER = tuple(SOURCE_ENUM_BY_NAME)
 NOTIFICATION_SCHEMAS: dict[str, NotificationSchema] = {
@@ -239,6 +316,15 @@ NOTIFICATION_POSITIONAL_FIELDS = {
 }
 
 
+def _holding_config_mutex(function):
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        with CONFIG_FILE_MUTEX:
+            return function(*args, **kwargs)
+
+    return wrapper
+
+
 class ConfigEditError(ValueError):
     pass
 
@@ -254,9 +340,14 @@ def _assignment(tree, name):
 
 
 def _dict_item(node, key_name):
+    """The value of a literal dict entry, or None without one.
+
+    Python keeps the last of repeated keys, so this returns the last entry
+    for key_name: the one the miner uses, and the one edits must change.
+    """
     if not isinstance(node, ast.Dict):
         return None
-    for key, value in zip(node.keys, node.values):
+    for key, value in reversed(list(zip(node.keys, node.values))):
         if isinstance(key, ast.Constant) and key.value == key_name:
             return value
     return None
@@ -302,6 +393,139 @@ def _streamer_value(node):
             ):
                 return keyword.value.value
     return None
+
+
+def _source_flag_unreadable(mine_node, key):
+    """Whether a MINE_CONFIG setting is set to something other than True/False.
+
+    The miner turns these on only when the value is True itself, which an
+    expression such as 1 or bool(x) can't be read for.
+    """
+    value = _dict_item(mine_node, key) if isinstance(mine_node, ast.Dict) else None
+    return value is not None and not (
+        isinstance(value, ast.Constant) and isinstance(value.value, bool)
+    )
+
+
+def _source_flag_true(mine_node, key, default=False):
+    """Whether a MINE_CONFIG entry is True, read from its own node.
+
+    Read per entry, not from the whole dict: one key the reader can't
+    represent, such as str("x"), would hide every setting.
+    """
+    value = _dict_item(mine_node, key) if isinstance(mine_node, ast.Dict) else None
+    if value is None:
+        return default
+    return isinstance(value, ast.Constant) and value.value is True
+
+
+# Calls that can set a module name from a string, which no binding check sees.
+_NAMESPACE_CALLS = {"exec", "eval", "globals", "locals", "vars", "setattr"}
+
+
+def _bound_names(node):
+    """The names a statement or expression node binds without an ast.Name."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, ast.alias) and node.name != "*":
+        return [node.asname or node.name.split(".")[0]]
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return list(node.names)
+    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return [node.name] if node.name else []
+    if isinstance(node, ast.MatchMapping):
+        return [node.rest] if node.rest else []
+    return []
+
+
+def _require_config_dicts_unchanged(tree, names=("MINER_CONFIG", "MINE_CONFIG")):
+    """Refuse when config.py may change a settings dict after building it.
+
+    The dashboard reads and edits the dict's literal entries, but the miner
+    gets the dict as the whole file leaves it: a later MINE_CONFIG["x"] = ...,
+    MINE_CONFIG.update(...), an alias, an import or a function that changes
+    or replaces it wins. Any mention or binding of the name besides the one
+    assignment counts, as do a wildcard import after it and calls such as
+    exec() or globals() that can set it from a string.
+    """
+    nodes = list(ast.walk(tree))
+    dynamic = any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in _NAMESPACE_CALLS
+        for node in nodes
+    ) or any(
+        isinstance(node, ast.Attribute) and node.attr == "__dict__" for node in nodes
+    )
+    for name in names:
+        assigned = next(
+            (
+                node
+                for node in tree.body
+                if isinstance(node, ast.Assign)
+                and any(
+                    isinstance(target, ast.Name) and target.id == name
+                    for target in node.targets
+                )
+            ),
+            None,
+        )
+        mentions = sum(
+            isinstance(node, ast.Name) and node.id == name for node in nodes
+        ) + sum(_bound_names(node).count(name) for node in nodes)
+        # A = MINE_CONFIG = {...} binds A to the same dict.
+        aliased = assigned is not None and len(assigned.targets) > 1
+        wildcard = assigned is not None and any(
+            isinstance(node, ast.ImportFrom)
+            and any(alias.name == "*" for alias in node.names)
+            and node.lineno > assigned.lineno
+            for node in nodes
+        )
+        if mentions > 1 or aliased or wildcard or dynamic:
+            raise ConfigEditError(
+                f"config.py uses or replaces {name} after setting it, so the "
+                "dashboard can't tell which stream source settings the miner "
+                "gets. Edit them in config.py instead."
+            )
+
+
+def _followers_unlisted(priority_node, mine_node):
+    """Whether Followers runs while a non-empty list leaves it out.
+
+    The miner then still mines followed channels but gives those not in
+    STREAMERS no watch streaks, so a save must not add it to the list.
+    """
+    return (
+        isinstance(priority_node, (ast.List, ast.Tuple))
+        and bool(priority_node.elts)
+        and "FOLLOWERS" not in _listed_source_members(priority_node)
+        and _source_flag_true(mine_node, "followers")
+    )
+
+
+def _locked_sources(mine_node):
+    """The sources whose prerequisite setting is off, in SOURCE_PREREQUISITES."""
+    return [
+        name
+        for name, (key, default, _message) in SOURCE_PREREQUISITES.items()
+        if not _source_flag_true(mine_node, key, default)
+    ]
+
+
+def _listed_source_members(node):
+    """The StreamerSource member names in a literal priority list, in order.
+
+    The miner skips anything in the list that isn't a StreamerSource, such as
+    the string "CATEGORIES", so the dashboard does too.
+    """
+    if not isinstance(node, (ast.List, ast.Tuple)):
+        return []
+    members = set(SOURCE_ENUM_BY_NAME.values())
+    return [
+        item.attr
+        for item in node.elts
+        if isinstance(item, ast.Attribute) and item.attr in members
+    ]
 
 
 def _simple_value(node):
@@ -352,10 +576,11 @@ def read_config_literal(source, assignment_name, key=None, default=None):
 def _base_web_config(config_path: str | os.PathLike[str]) -> WebConfig:
     from TwitchChannelPointsMiner.classes.Settings import Events
 
-    source = Path(config_path).read_text(encoding="utf-8")
+    source = _read_config_source(config_path)
     tree, streamer_nodes, category_nodes = _config_lists(source)
     miner = _simple_value(_assignment(tree, "MINER_CONFIG")) or {}
     mine = _simple_value(_assignment(tree, "MINE_CONFIG")) or {}
+    analytics_node = _assignment(tree, "ANALYTICS_CONFIG")
     global_streamer_settings = miner.get("streamer_settings") or {}
     effective_streamer_defaults = dict(STREAMER_SETTING_DEFAULTS)
     effective_streamer_defaults.update(
@@ -404,25 +629,55 @@ def _base_web_config(config_path: str | os.PathLike[str]) -> WebConfig:
         for node in category_nodes.elts
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
     ]
-    source_priority = miner.get("streamer_source_priority") or list(
-        ("STREAMERS", "FOLLOWERS", "CATEGORIES", "BADGES", "WILDCARD_CATEGORIES")
-    )
+    miner_node = _assignment(tree, "MINER_CONFIG")
+    priority_node = _dict_item(miner_node, "streamer_source_priority")
+    mine_node = _assignment(tree, "MINE_CONFIG")
+    # The checks the dashboard's save makes, which writes the priority and
+    # every key in SOURCE_FLAG_KEYS: when they refuse, the switches may not
+    # show what the miner uses either (a ** mapping can set any of them).
+    try:
+        for node, name in ((miner_node, "MINER_CONFIG"), (mine_node, "MINE_CONFIG")):
+            if not isinstance(node, ast.Dict):
+                raise ConfigEditError(f"{name} must be a literal dictionary.")
+        _require_config_dicts_unchanged(tree)
+        _require_dict_edit_allowed(
+            miner_node, "MINER_CONFIG", "streamer_source_priority"
+        )
+        _require_readable_source_priority(priority_node)
+        prerequisites = [key for key, _, _ in SOURCE_PREREQUISITES.values()]
+        for key in (*SOURCE_FLAG_KEYS, *prerequisites):
+            _require_dict_edit_allowed(mine_node, "MINE_CONFIG", key)
+            if _source_flag_unreadable(mine_node, key):
+                raise ConfigEditError(f"MINE_CONFIG[{key!r}] isn't True or False.")
+        sources_editable = True
+    except ConfigEditError:
+        sources_editable = False
+    locked_sources = _locked_sources(mine_node)
+    # A missing, None or empty list is the default order. Any other list is
+    # read as the miner reads it, so one with no StreamerSource in it leaves
+    # Followers out.
+    if isinstance(priority_node, (ast.List, ast.Tuple)) and priority_node.elts:
+        source_priority = _listed_source_members(priority_node)
+    else:
+        source_priority = list(SOURCE_ENUM_BY_NAME.values())
     sources = {
-        "streamers": "STREAMERS" in source_priority,
-        "followers": "FOLLOWERS" in source_priority
-        and bool(mine.get("followers", False)),
-        "categories": "CATEGORIES" in source_priority and bool(categories),
-        "badges": "BADGES" in source_priority
-        and bool(mine.get("auto_mine_badge_drops", False)),
-        "wildcard_categories": "WILDCARD_CATEGORIES" in source_priority
-        and bool(mine.get("wildcard_categories", False)),
+        # ALWAYS_ON_SOURCES: the miner runs them whatever the list says.
+        "streamers": True,
+        "categories": True,
+        # The miner runs these on their own setting, listed or not, and only
+        # when it is True itself.
+        "followers": _source_flag_true(mine_node, "followers"),
+        "badges": _source_flag_true(mine_node, "auto_mine_badge_drops")
+        and "badges" not in locked_sources,
+        "wildcard_categories": _source_flag_true(mine_node, "wildcard_categories")
+        and "wildcard_categories" not in locked_sources,
     }
     ui_name_by_enum = {enum: name for name, enum in SOURCE_ENUM_BY_NAME.items()}
-    source_order = [
-        ui_name_by_enum[member]
-        for member in source_priority
-        if member in ui_name_by_enum
-    ]
+    source_order = []
+    for member in source_priority:
+        # Once each: a repeated member would make two rows of one source.
+        if member in ui_name_by_enum and ui_name_by_enum[member] not in source_order:
+            source_order.append(ui_name_by_enum[member])
     source_order += [name for name in DEFAULT_SOURCE_ORDER if name not in source_order]
     notifications: dict[str, NotificationState] = {}
     for provider, schema in NOTIFICATION_SCHEMAS.items():
@@ -468,10 +723,16 @@ def _base_web_config(config_path: str | os.PathLike[str]) -> WebConfig:
         },
         "sources": sources,
         "source_order": source_order,
-        "category_drops_override_streamers": mine.get(
-            "category_drops_override_streamers", False
-        )
-        is True,
+        "sources_editable": sources_editable,
+        "always_on_sources": list(ALWAYS_ON_SOURCES),
+        # Switches that can't be turned on until config.py changes.
+        "locked_sources": locked_sources,
+        "followers_without_watch_streaks": _followers_unlisted(
+            priority_node, mine_node
+        ),
+        "category_drops_override_streamers": _source_flag_true(
+            mine_node, "category_drops_override_streamers"
+        ),
         "logging": {
             "console_level": logger_settings.get("console_level", "INFO"),
             "file_level": logger_settings.get("file_level", "DEBUG"),
@@ -484,6 +745,7 @@ def _base_web_config(config_path: str | os.PathLike[str]) -> WebConfig:
             "startup_only": startup_only,
         },
         "login": {"android": miner.get("android_login", False) is True},
+        "history": _history_settings(analytics_node),
         "notifications": notifications,
         "notification_schemas": NOTIFICATION_SCHEMAS,
         # WATCH_STATUS is never sent to notifiers, so it isn't offered.
@@ -491,6 +753,88 @@ def _base_web_config(config_path: str | os.PathLike[str]) -> WebConfig:
             event.name for event in Events if event is not Events.WATCH_STATUS
         ],
     }
+
+
+_UNREADABLE = object()
+
+
+def _analytics_literal(analytics_node, key):
+    """The ANALYTICS_CONFIG value the miner runs with, as a literal: None
+    when the key is missing (or ANALYTICS_CONFIG is None), _UNREADABLE when
+    the dashboard can't evaluate it (ANALYTICS_CONFIG or the value is a
+    variable or a call, or a later ``**`` entry or computed key may set
+    the key)."""
+
+    if analytics_node is None or (
+        isinstance(analytics_node, ast.Constant) and analytics_node.value is None
+    ):
+        return None
+    if not isinstance(analytics_node, ast.Dict):
+        return _UNREADABLE
+    node = None
+    for item_key, value in zip(analytics_node.keys, analytics_node.values):
+        if item_key is None or not isinstance(item_key, ast.Constant):
+            # ``**mapping`` or a computed key: it may set the key,
+            # overriding what came before.
+            node = _UNREADABLE
+        elif item_key.value == key:
+            # The last entry wins, as in Python (and the editor writes it).
+            node = value
+    if node is None:
+        return None
+    if node is _UNREADABLE:
+        return _UNREADABLE
+    try:
+        return ast.literal_eval(cast(ast.AST, node))
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return _UNREADABLE
+
+
+def _history_retention_value(value):
+    """The retention History runs with for a configured value, read the way
+    ``history._history_retention_days`` reads it."""
+
+    days = None if value is None else parse_retention_days(value)
+    return HISTORY_RETENTION_DEFAULT if days is None else days
+
+
+def _history_settings(analytics_node):
+    """History's settings as the miner reads them.  A value the dashboard
+    can't evaluate is None: the form leaves it alone unless changed."""
+
+    retention = _analytics_literal(analytics_node, "history_retention_days")
+    retention = (
+        None if retention is _UNREADABLE else _history_retention_value(retention)
+    )
+    import_analytics = _analytics_literal(analytics_node, "history_import_analytics")
+    import_analytics = (
+        None if import_analytics is _UNREADABLE else import_analytics is not False
+    )
+    override, ignored = _history_retention_override()
+    return {
+        "retention_days": retention,
+        "import_analytics": import_analytics,
+        # A valid environment value wins over the saved one.
+        "retention_env_override": override,
+        # Set but invalid: History ignores it (and logs a warning).
+        "retention_env_ignored": ignored,
+        # The most the form saves; a larger configured value is shown in a
+        # note instead of in the box.
+        "retention_max_days": HISTORY_RETENTION_MAX_DAYS,
+    }
+
+
+def _history_retention_override():
+    """``(days, ignored)`` for TCPM_HISTORY_RETENTION_DAYS, read the way
+    ``history._history_retention_days`` reads it: days is None unless it is
+    a whole number of days, 0 or more; ignored is True when it is set to
+    anything else."""
+
+    raw = os.environ.get(HISTORY_RETENTION_ENV_VAR)
+    if raw in (None, ""):
+        return None, False
+    days = parse_retention_days(raw)
+    return days, days is None
 
 
 def _overrides_path(config_path):
@@ -525,99 +869,115 @@ def read_managed_web_config(config_path: str | os.PathLike[str]) -> WebConfig:
     return _base_web_config(config_path)
 
 
+@_holding_config_mutex
 def migrate_web_config(config_path):
     path = _overrides_path(config_path)
     if not path.is_file():
         return False
-    overrides = load_web_overrides(config_path)
-    if "streamers" in overrides:
-        records = overrides["streamers"]
-        if not isinstance(records, list):
-            raise ConfigEditError("Managed streamers must be a list.")
-        for record in records:
-            if not isinstance(record, dict):
-                raise ConfigEditError("Each managed streamer must be an object.")
-            username = record.get("username")
-            if not isinstance(username, str) or STREAMER_RE.fullmatch(username) is None:
-                raise ConfigEditError("Each managed streamer needs a valid username.")
-            _validate_streamer_settings(record.get("settings", {}))
-        try:
-            always_write = {}
+    # Move everything into config.py in one write before retiring the file,
+    # so a refusal part-way leaves both files as they were.
+    with _config_edit(config_path):
+        overrides = load_web_overrides(config_path)
+        if "streamers" in overrides:
+            records = overrides["streamers"]
+            if not isinstance(records, list):
+                raise ConfigEditError("Managed streamers must be a list.")
             for record in records:
-                key = _username_key(record["username"])
-                # _write_streamers uses the first record for each username.
-                if key not in always_write:
-                    always_write[key] = _require_editable_settings(
-                        config_path, key, record.get("settings") or {}
+                if not isinstance(record, dict):
+                    raise ConfigEditError("Each managed streamer must be an object.")
+                username = record.get("username")
+                if (
+                    not isinstance(username, str)
+                    or STREAMER_RE.fullmatch(username) is None
+                ):
+                    raise ConfigEditError(
+                        "Each managed streamer needs a valid username."
                     )
-            _write_streamers(
-                config_path,
-                records,
-                {_username_key(str(record.get("username", ""))) for record in records},
-                always_write=always_write,
-            )
-        except ConfigEditError as error:
-            raise ConfigEditError(
-                f"Couldn't move the streamers saved in {path.name} into "
-                f"config.py. {error} To discard them instead, delete "
-                f"{path.name}."
-            ) from error
-    if "categories" in overrides:
-        categories = overrides["categories"]
-        if not isinstance(categories, list) or any(
-            not _valid_managed_category(category) for category in categories
-        ):
-            raise ConfigEditError("Managed categories must be a list of valid values.")
-        _write_config_categories(config_path, categories)
-    actions = {
-        "category": "update_category",
-        "sources": "update_sources",
-        "logging": "update_logging",
-        "updates": "update_updates",
-    }
-    for name, action in actions.items():
-        if name in overrides:
-            if not isinstance(overrides[name], dict):
-                messages = {
-                    "category": "Invalid managed category settings.",
-                    "sources": "Managed stream sources must be Boolean values.",
-                    "logging": "Invalid managed logging settings.",
-                    "updates": "Invalid managed update settings.",
+                _validate_streamer_settings(record.get("settings", {}))
+            try:
+                always_write = {}
+                for record in records:
+                    key = _username_key(record["username"])
+                    # _write_streamers uses the first record for each username.
+                    if key not in always_write:
+                        always_write[key] = _require_editable_settings(
+                            config_path, key, record.get("settings") or {}
+                        )
+                _write_streamers(
+                    config_path,
+                    records,
+                    {
+                        _username_key(str(record.get("username", "")))
+                        for record in records
+                    },
+                    always_write=always_write,
+                )
+            except ConfigEditError as error:
+                raise ConfigEditError(
+                    f"Couldn't move the streamers saved in {path.name} into "
+                    f"config.py. {error} To discard them instead, delete "
+                    f"{path.name}."
+                ) from error
+        if "categories" in overrides:
+            categories = overrides["categories"]
+            if not isinstance(categories, list) or any(
+                not _valid_managed_category(category) for category in categories
+            ):
+                raise ConfigEditError(
+                    "Managed categories must be a list of valid values."
+                )
+            _write_config_categories(config_path, categories)
+        actions = {
+            "category": "update_category",
+            "sources": "update_sources",
+            "logging": "update_logging",
+            "updates": "update_updates",
+        }
+        for name, action in actions.items():
+            if name in overrides:
+                if not isinstance(overrides[name], dict):
+                    messages = {
+                        "category": "Invalid managed category settings.",
+                        "sources": "Managed stream sources must be Boolean values.",
+                        "logging": "Invalid managed logging settings.",
+                        "updates": "Invalid managed update settings.",
+                    }
+                    raise ConfigEditError(messages[name])
+                _update_managed_web_config(
+                    config_path,
+                    {"action": action, "values": overrides[name]},
+                    migrating=True,
+                )
+        notifications = overrides.get("notifications", {})
+        if not isinstance(notifications, dict):
+            raise ConfigEditError("Managed notifications must be an object.")
+        for provider, update in notifications.items():
+            if provider not in NOTIFICATION_SCHEMAS or not isinstance(update, dict):
+                raise ConfigEditError("Invalid managed notification provider.")
+            if not isinstance(update.get("fields", {}), dict) or not isinstance(
+                update.get("secrets", {}), dict
+            ):
+                raise ConfigEditError(
+                    "Managed notification fields and secrets must be objects."
+                )
+            values = dict(update.get("fields", {}))
+            values.update(
+                {
+                    name: value
+                    for name, value in update.get("secrets", {}).items()
+                    if name in _schema_secrets(provider)
                 }
-                raise ConfigEditError(messages[name])
+            )
+            if "enabled" in update:
+                values["enabled"] = update["enabled"]
             _update_managed_web_config(
-                config_path, {"action": action, "values": overrides[name]}
+                config_path,
+                {
+                    "action": "update_notification",
+                    "provider": provider,
+                    "values": values,
+                },
             )
-    notifications = overrides.get("notifications", {})
-    if not isinstance(notifications, dict):
-        raise ConfigEditError("Managed notifications must be an object.")
-    for provider, update in notifications.items():
-        if provider not in NOTIFICATION_SCHEMAS or not isinstance(update, dict):
-            raise ConfigEditError("Invalid managed notification provider.")
-        if not isinstance(update.get("fields", {}), dict) or not isinstance(
-            update.get("secrets", {}), dict
-        ):
-            raise ConfigEditError(
-                "Managed notification fields and secrets must be objects."
-            )
-        values = dict(update.get("fields", {}))
-        values.update(
-            {
-                name: value
-                for name, value in update.get("secrets", {}).items()
-                if name in _schema_secrets(provider)
-            }
-        )
-        if "enabled" in update:
-            values["enabled"] = update["enabled"]
-        _update_managed_web_config(
-            config_path,
-            {
-                "action": "update_notification",
-                "provider": provider,
-                "values": values,
-            },
-        )
     os.replace(path, path.with_name(f".{WEB_CONFIG_FILENAME}.migrated.bak"))
     return True
 
@@ -646,78 +1006,149 @@ def _write_web_overrides(config_path, data):
 
 def _write_config_categories(config_path, categories):
     path = Path(config_path)
-    mode = stat.S_IMODE(path.stat().st_mode)
-    source = path.read_text(encoding="utf-8")
-    _tree, _streamers, category_node = _config_lists(source)
-    lines = source.splitlines(keepends=True)
-    line_start = sum(
-        len(line.encode("utf-8")) for line in lines[: category_node.lineno - 1]
+    encoded = _read_config_bytes(path)
+    tree, _streamers, category_node = _config_lists(encoded.decode("utf-8-sig"))
+    _require_dict_edit_allowed(
+        _assignment(tree, "MINE_CONFIG"), "MINE_CONFIG", "categories"
     )
-    end_line_start = sum(
-        len(line.encode("utf-8")) for line in lines[: category_node.end_lineno - 1]
+    if not all(
+        isinstance(item, ast.Constant) and isinstance(item.value, str)
+        for item in category_node.elts
+    ):
+        # The list is rewritten from the names the dashboard reads, so a
+        # variable or *unpacking in it would be dropped.
+        raise ConfigEditError(
+            "MINE_CONFIG['categories'] in config.py has entries that aren't "
+            "plain strings, so the dashboard can't change the list without "
+            "losing them. Edit the categories in config.py instead."
+        )
+    encoded_lines = encoded.splitlines(keepends=True)
+    start = _byte_offset(encoded_lines, category_node.lineno, category_node.col_offset)
+    end = _byte_offset(
+        encoded_lines, category_node.end_lineno, category_node.end_col_offset
     )
-    start = line_start + category_node.col_offset
-    end = end_line_start + category_node.end_col_offset
-    indentation = lines[category_node.lineno - 1][
-        : len(lines[category_node.lineno - 1])
-        - len(lines[category_node.lineno - 1].lstrip())
-    ]
+    line = _line_text(encoded_lines, category_node.lineno)
+    indentation = line[: len(line) - len(line.lstrip())]
     if categories:
+        newline = _newline(encoded)
         rendered = (
-            "[\n"
-            + "".join(f"{indentation}    {category!r},\n" for category in categories)
+            "["
+            + newline
+            + "".join(
+                f"{indentation}    {category!r},{newline}" for category in categories
+            )
             + f"{indentation}]"
         )
     else:
         rendered = "[]"
-    encoded = source.encode("utf-8")
     updated = encoded[:start] + rendered.encode("utf-8") + encoded[end:]
-
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", dir=str(path.parent), text=False
-    )
-    try:
-        with os.fdopen(descriptor, "wb") as temporary:
-            temporary.write(updated)
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        try:
-            os.chmod(temporary_name, mode)
-        except OSError:
-            # Some mounted and Windows filesystems do not expose POSIX modes.
-            pass
-        try:
-            os.replace(temporary_name, path)
-        except OSError as error:
-            # Docker and Podman reject replacing a directly bind-mounted file
-            # with EBUSY. The file itself can still be writable, so fall back
-            # to updating that mount in place. Directory mounts continue to
-            # use the atomic replacement above.
-            if error.errno != errno.EBUSY:
-                raise
-            with path.open("r+b") as handle:
-                handle.seek(0)
-                handle.write(updated)
-                handle.truncate()
-                handle.flush()
-                os.fsync(handle.fileno())
-    finally:
-        if os.path.exists(temporary_name):
-            os.unlink(temporary_name)
+    _require_parses(updated)
+    _store_config_bytes(path, updated)
 
 
 def _replace_config_node(config_path, node, rendered):
     path = Path(config_path)
-    mode = stat.S_IMODE(path.stat().st_mode)
-    source = path.read_text(encoding="utf-8")
-    lines = source.splitlines(keepends=True)
-    start = sum(len(line.encode("utf-8")) for line in lines[: node.lineno - 1])
-    start += node.col_offset
-    end = sum(len(line.encode("utf-8")) for line in lines[: node.end_lineno - 1])
-    end += node.end_col_offset
-    encoded = source.encode("utf-8")
+    # Read bytes, not text: read_text() translates CRLF to LF, which would
+    # rewrite every line ending in the user's file.
+    encoded = _read_config_bytes(path)
+    # Split bytes, not str: str.splitlines() also breaks on U+2028, a form
+    # feed and similar characters, which would shift the offsets and splice
+    # the value into the wrong place.
+    encoded_lines = encoded.splitlines(keepends=True)
+    start = _byte_offset(encoded_lines, node.lineno, node.col_offset)
+    end = _byte_offset(encoded_lines, node.end_lineno, node.end_col_offset)
     updated = encoded[:start] + rendered.encode("utf-8") + encoded[end:]
-    _replace_config_bytes(path, updated, mode)
+    _require_parses(updated)
+    _store_config_bytes(path, updated)
+
+
+def _staged_key(config_path):
+    return os.path.abspath(os.fspath(config_path))
+
+
+def _read_config_bytes(config_path):
+    """config.py as this thread's open edit has it, or as it is on disk."""
+    staged = getattr(_STAGED_CONFIG, "files", None)
+    if staged is not None:
+        key = _staged_key(config_path)
+        if key in staged:
+            return staged[key]
+    return Path(config_path).read_bytes()
+
+
+def _read_config_source(config_path):
+    # Python's parser reads \r\n and \r line breaks itself, so the text
+    # doesn't need read_text()'s newline translation. utf-8-sig drops a BOM,
+    # which Python skips when it runs config.py but ast.parse(str) rejects.
+    return _read_config_bytes(config_path).decode("utf-8-sig")
+
+
+def _store_config_bytes(path, updated):
+    """Write config.py, or keep the bytes for the open edit to write later."""
+    staged = getattr(_STAGED_CONFIG, "files", None)
+    key = _staged_key(path)
+    if staged is not None and key in staged:
+        staged[key] = updated
+        return
+    path = Path(path)
+    _require_walrus_bindings_kept(path.read_bytes(), updated)
+    _replace_config_bytes(path, updated, stat.S_IMODE(path.stat().st_mode))
+
+
+@contextlib.contextmanager
+def _config_edit(config_path):
+    """Write all of an edit's changes to config.py at once, or none of them.
+
+    A dashboard action can change several parts of config.py, for example
+    MINER_CONFIG and then MINE_CONFIG. Writing each part as it goes would
+    leave the first change saved when a later part is refused, while the
+    dashboard reports the whole action as failed. Inside this block every
+    read sees the changes made so far and every write is kept in memory; the
+    result is written once when the block finishes without an error. A block
+    opened inside another one for the same file joins it.
+    """
+    key = _staged_key(config_path)
+    outer = getattr(_STAGED_CONFIG, "files", None)
+    if outer is not None and key in outer:
+        yield
+        return
+    path = Path(config_path)
+    original = path.read_bytes()
+    _STAGED_CONFIG.files = {**(outer or {}), key: original}
+    try:
+        yield
+        updated = _STAGED_CONFIG.files[key]
+    finally:
+        _STAGED_CONFIG.files = outer
+    if updated != original:
+        _require_walrus_bindings_kept(original, updated)
+        _replace_config_bytes(path, updated, stat.S_IMODE(path.stat().st_mode))
+
+
+def _walrus_targets(encoded):
+    # Counted, not a set: another (name := ...) elsewhere, such as in a
+    # function, doesn't make up for the one an edit removed.
+    return collections.Counter(
+        node.target.id
+        for node in ast.walk(ast.parse(encoded))
+        if isinstance(node, ast.NamedExpr)
+    )
+
+
+def _require_walrus_bindings_kept(original, updated):
+    """Refuse an edit that replaced or removed a (name := ...) expression.
+
+    Other code in config.py may use the name it binds, so dropping it could
+    leave config.py raising NameError when it runs.
+    """
+    lost = _walrus_targets(original) - _walrus_targets(updated)
+    if lost:
+        names = ", ".join(sorted(lost))
+        raise ConfigEditError(
+            f"This change would replace the expression that assigns {names} "
+            "with :=, which other settings in config.py may use. Make this "
+            "change in config.py instead."
+        )
 
 
 def _replace_config_bytes(path, updated, mode):
@@ -753,12 +1184,141 @@ def _expression(source):
     return ast.parse(source, mode="eval").body
 
 
+def _unpacked_dict_keys(node):
+    """The keys a ``**`` entry is known to set, or None when they can't be read."""
+    if not isinstance(node, ast.Dict):
+        return None
+    keys = set()
+    for key in node.keys:
+        if key is None or not (
+            isinstance(key, ast.Constant) and isinstance(key.value, str)
+        ):
+            return None
+        keys.add(key.value)
+    return keys
+
+
+def _require_dict_edit_allowed(dictionary, assignment_name, name):
+    """Refuse a dict edit unless the miner uses the literal entry it changes.
+
+    Python applies each entry in order, so a later ``**`` mapping or computed
+    key replaces an earlier literal entry. The dashboard could then report the
+    saved value while the miner keeps using another one. The edit is allowed
+    only when the last literal entry for name comes after every entry that
+    might set it, or when nothing else can set it and the edit adds the entry
+    at the end. An entry that might set it is a ``**`` mapping whose keys
+    can't all be read or that names it, or a key that isn't a constant.
+    """
+    index = next(
+        (
+            position
+            for position in reversed(range(len(dictionary.keys)))
+            if isinstance(dictionary.keys[position], ast.Constant)
+            and dictionary.keys[position].value == name
+        ),
+        None,
+    )
+    for position, key in enumerate(dictionary.keys):
+        if index is not None and position < index:
+            # The literal entry after this one wins.
+            continue
+        if isinstance(key, ast.Constant):
+            continue
+        if key is not None:
+            raise ConfigEditError(
+                f"{assignment_name} in config.py has a key that isn't a plain "
+                "string, so the dashboard can't tell whether it sets "
+                f"{name!r}. Edit {name!r} in config.py instead."
+            )
+        unpacked = _unpacked_dict_keys(dictionary.values[position])
+        if unpacked is None:
+            raise ConfigEditError(
+                f"{assignment_name} in config.py unpacks a mapping whose keys "
+                "cannot be read, so the dashboard cannot edit it reliably. "
+                f"Edit {name!r} in config.py instead."
+            )
+        if name in unpacked:
+            if index is None:
+                raise ConfigEditError(
+                    f"{assignment_name} in config.py sets {name!r} by "
+                    "unpacking a mapping, so the dashboard cannot edit it "
+                    f"reliably. Edit {name!r} in config.py instead."
+                )
+            raise ConfigEditError(
+                f"{assignment_name} in config.py unpacks a mapping after "
+                f"{name!r} that would override it. Edit {name!r} in "
+                "config.py instead."
+            )
+
+
+def _require_call_keywords_editable(call, names, label):
+    """Refuse keyword edits that * or ** arguments of the call may conflict with.
+
+    A keyword also passed through ``**`` makes the call raise TypeError when
+    config.py runs, and arguments the dashboard can't read may supply any
+    keyword, so it can't show or change them reliably.
+    """
+    if any(isinstance(argument, ast.Starred) for argument in call.args):
+        raise ConfigEditError(
+            f"{label} in config.py uses * arguments, so the dashboard cannot "
+            "edit it reliably. Edit it in config.py instead."
+        )
+    for keyword in call.keywords:
+        if keyword.arg is not None:
+            continue
+        unpacked = _unpacked_dict_keys(keyword.value)
+        conflicts = sorted(names if unpacked is None else set(names) & unpacked)
+        if conflicts:
+            raise ConfigEditError(
+                f"{label} in config.py passes ** arguments that may set "
+                f"{', '.join(map(repr, conflicts))}, so the dashboard cannot "
+                "edit it reliably. Edit it in config.py instead."
+            )
+
+
+def _require_logger_settings_editable(config_path, names=()):
+    """Refuse a LoggerSettings edit the miner wouldn't see as saved.
+
+    MINER_CONFIG's logger_settings entry must be the one the miner uses, and
+    the LoggerSettings(...) call must not take names through * or **.
+    """
+    tree = ast.parse(_read_config_source(config_path))
+    dictionary = _assignment(tree, "MINER_CONFIG")
+    if not isinstance(dictionary, ast.Dict):
+        raise ConfigEditError("MINER_CONFIG must be a literal dictionary.")
+    _require_dict_edit_allowed(dictionary, "MINER_CONFIG", "logger_settings")
+    logger_settings = _dict_item(dictionary, "logger_settings")
+    if isinstance(logger_settings, ast.Call) and not _is_constructor_call(
+        logger_settings, "LoggerSettings", tree, "TwitchChannelPointsMiner.logger"
+    ):
+        # A helper such as make_logger() doesn't take LoggerSettings'
+        # arguments, so adding one would raise TypeError when config.py runs.
+        raise ConfigEditError(
+            "MINER_CONFIG['logger_settings'] in config.py isn't written as "
+            "LoggerSettings(...), so the dashboard can't change it. Edit it "
+            "in config.py instead."
+        )
+    if isinstance(logger_settings, ast.Call) and names:
+        _require_call_keywords_editable(
+            logger_settings, names, "MINER_CONFIG['logger_settings']"
+        )
+
+
 def _set_dict_items(config_path, assignment_name, values):
+    if not values:
+        return
+    # Check every value before writing any of them, so a refusal leaves
+    # config.py exactly as it was.
+    dictionary = _assignment(
+        ast.parse(_read_config_source(config_path)), assignment_name
+    )
+    if not isinstance(dictionary, ast.Dict):
+        raise ConfigEditError(f"{assignment_name} must be a literal dictionary.")
+    for name in values:
+        _require_dict_edit_allowed(dictionary, assignment_name, name)
     for name, rendered in values.items():
-        source = Path(config_path).read_text(encoding="utf-8")
+        source = _read_config_source(config_path)
         dictionary = _assignment(ast.parse(source), assignment_name)
-        if not isinstance(dictionary, ast.Dict):
-            raise ConfigEditError(f"{assignment_name} must be a literal dictionary.")
         existing = {
             key.value: index
             for index, key in enumerate(dictionary.keys)
@@ -772,10 +1332,31 @@ def _set_dict_items(config_path, assignment_name, values):
             _insert_config_item(config_path, dictionary, f"{name!r}: {rendered}")
 
 
+def _bom_length(encoded_lines, lineno):
+    """Bytes of a UTF-8 BOM before ast's column 0 on this line.
+
+    Python skips a BOM at the start of the file, and ast doesn't count it
+    in the first line's columns.
+    """
+    if lineno == 1 and encoded_lines and encoded_lines[0].startswith(codecs.BOM_UTF8):
+        return len(codecs.BOM_UTF8)
+    return 0
+
+
 def _byte_offset(encoded_lines, lineno, col_offset):
     # ast columns are UTF-8 byte offsets, and bytes.splitlines() breaks lines
     # exactly where the tokenizer does (unlike str.splitlines()).
-    return sum(len(line) for line in encoded_lines[: lineno - 1]) + col_offset
+    return (
+        sum(len(line) for line in encoded_lines[: lineno - 1])
+        + _bom_length(encoded_lines, lineno)
+        + col_offset
+    )
+
+
+def _line_text(encoded_lines, lineno):
+    """The text of a line as ast sees it (without the file's BOM)."""
+    line = encoded_lines[lineno - 1]
+    return line[_bom_length(encoded_lines, lineno) :].decode("utf-8")
 
 
 def _container_children(container):
@@ -799,7 +1380,7 @@ def _scan_item_tail(segment):
     while index < len(segment):
         char = segment[index : index + 1]
         if char == b"#":
-            newline = segment.find(b"\n", index)
+            newline = _line_break_at(segment, index)
             index = len(segment) if newline == -1 else newline
             continue
         if char == b",":
@@ -812,10 +1393,11 @@ def _scan_item_tail(segment):
 
 def _insert_config_item(config_path, container, rendered):
     path = Path(config_path)
-    encoded = path.read_text(encoding="utf-8").encode("utf-8")
+    # Read bytes, so the inserted line uses the file's own line endings.
+    encoded = _read_config_bytes(path)
     updated = _insert_item_bytes(encoded, container, rendered)
     _require_parses(updated)
-    _replace_config_bytes(path, updated, stat.S_IMODE(path.stat().st_mode))
+    _store_config_bytes(path, updated)
 
 
 def _require_parses(encoded):
@@ -857,7 +1439,7 @@ def _insert_item_bytes(encoded, container, rendered, inline=False):
         )
     # bytes.splitlines() breaks only on CR and LF, so the line number lines up
     # with ast's even when the file has form feeds or U+2028 in it.
-    container_line = encoded_lines[container.lineno - 1].decode("utf-8")
+    container_line = _line_text(encoded_lines, container.lineno)
     base_indent = container_line[: len(container_line) - len(container_line.lstrip())]
     indentation = base_indent + "    "
     newline = _newline(encoded)
@@ -877,8 +1459,12 @@ def _insert_item_bytes(encoded, container, rendered, inline=False):
 
 
 def _newline(encoded):
-    """The line break config.py uses, so edits don't mix CRLF and LF."""
-    return "\r\n" if b"\r\n" in encoded else "\n"
+    """The line break config.py uses, so edits don't mix CRLF, CR and LF."""
+    if b"\r\n" in encoded:
+        return "\r\n"
+    if b"\r" in encoded and b"\n" not in encoded:
+        return "\r"
+    return "\n"
 
 
 def _call_keyword(call, name):
@@ -899,15 +1485,41 @@ def _set_call_keywords(call, values):
             keyword.value = value
 
 
-def _write_call_keywords(config_path, find_call, values):
+def _logger_settings_positional_fields():
+    """LoggerSettings' parameters in the order it takes them positionally."""
+    import inspect
+
+    from TwitchChannelPointsMiner.logger import LoggerSettings
+
+    return tuple(inspect.signature(LoggerSettings.__init__).parameters)[1:]
+
+
+def _write_call_keywords(
+    config_path, find_call, values, label="A constructor call", positional=()
+):
+    """Set keyword arguments of a call in config.py.
+
+    positional names the call's parameters in order. A value already passed
+    positionally is replaced where it is: adding it as a keyword too would
+    make the call raise TypeError when config.py runs.
+    """
+    if not values:
+        return
+    call = find_call(ast.parse(_read_config_source(config_path)))
+    if not isinstance(call, ast.Call):
+        raise ConfigEditError("Expected a constructor call in config.py.")
+    _require_call_keywords_editable(call, set(values), label)
     for name, rendered in values.items():
-        source = Path(config_path).read_text(encoding="utf-8")
+        source = _read_config_source(config_path)
         call = find_call(ast.parse(source))
-        if not isinstance(call, ast.Call):
-            raise ConfigEditError("Expected a constructor call in config.py.")
         keyword = _call_keyword(call, name)
+        given_positionally = tuple(positional)[: len(call.args)]
         if keyword is not None:
             _replace_config_node(config_path, keyword.value, rendered)
+        elif name in given_positionally:
+            _replace_config_node(
+                config_path, call.args[given_positionally.index(name)], rendered
+            )
         else:
             _insert_config_item(config_path, call, f"{name}={rendered}")
 
@@ -923,7 +1535,7 @@ def _write_streamers(config_path, records, updated_usernames=None, always_write=
     # values it inherits from the global defaults stay inherited.
     path = Path(config_path)
     # Read bytes, so CRLF line breaks are kept.
-    original = path.read_bytes()
+    original = _read_config_bytes(path)
     # The miner uses only one entry for a duplicated username, so edits to
     # it can't be applied reliably.
     keys = [
@@ -1045,16 +1657,18 @@ def _write_streamers(config_path, records, updated_usernames=None, always_write=
             encoded = _with_config_import(
                 encoded,
                 "from TwitchChannelPointsMiner.classes.Chat import ChatPresence",
+                ("STREAMERS",),
             )
         encoded = _with_config_import(
             encoded,
             "from TwitchChannelPointsMiner.classes.entities.Streamer import "
             "Streamer, StreamerSettings",
+            ("STREAMERS",),
         )
 
     if encoded != original:
         _require_parses(encoded)
-        _replace_config_bytes(path, encoded, stat.S_IMODE(path.stat().st_mode))
+        _store_config_bytes(path, encoded)
 
 
 def _username_key(username):
@@ -1068,7 +1682,7 @@ def _streamer_key(node):
 
 
 def _streamers_list(encoded):
-    return _config_lists(encoded.decode("utf-8"))[1]
+    return _config_lists(encoded.decode("utf-8-sig"))[1]
 
 
 def _node_span(encoded_lines, node):
@@ -1114,7 +1728,7 @@ def _redundant_paren_start(encoded, boundary, start, parens):
     while index < start:
         char = encoded[index : index + 1]
         if char == b"#":
-            newline = encoded.find(b"\n", index, start)
+            newline = _line_break_at(encoded, index, start)
             index = start if newline == -1 else newline
             continue
         if char == b"(":
@@ -1134,11 +1748,11 @@ def _own_lines_span(encoded, start, end, closing, is_last, has_comma):
     Returns None for other layouts. start and end include the entry's
     redundant parentheses.
     """
-    line_start = encoded.rfind(b"\n", 0, start) + 1
+    line_start = _line_start(encoded, start)
     if encoded[line_start:start].strip(b" \t"):
         return None
-    newline = encoded.find(b"\n", end)
-    line_end = len(encoded) if newline == -1 else newline + 1
+    line_end = end + len(_line_tail(encoded, end))
+    line_end += len(_line_break_bytes(encoded, line_end))
     if closing < line_end:
         if not is_last:
             return None
@@ -1154,9 +1768,12 @@ def _own_lines_span(encoded, start, end, closing, is_last, has_comma):
 
 def _comments(encoded):
     """(line, text) for every comment in encoded."""
+    # BytesIO.readline splits only at LF, so a file with CR line breaks
+    # would read as one line. bytes.splitlines() breaks where Python does.
+    lines = iter(encoded.splitlines(keepends=True))
     return [
         (token.start[0], token.string)
-        for token in tokenize.tokenize(io.BytesIO(encoded).readline)
+        for token in tokenize.tokenize(lambda: next(lines, b""))
         if token.type == tokenize.COMMENT
     ]
 
@@ -1186,7 +1803,7 @@ def _remove_list_item(encoded, container, index):
         re.sub(rb"#[^\r\n]*", b"", encoded[end : end + item_end]).count(b")"),
     )
     end += item_end
-    lines = (encoded.count(b"\n", 0, start) + 1, encoded.count(b"\n", 0, end) + 1)
+    lines = (_line_number(encoded, start), _line_number(encoded, end))
 
     own_lines = _own_lines_span(encoded, start, end, closing, is_last, has_comma)
     if own_lines is not None:
@@ -1200,7 +1817,9 @@ def _remove_list_item(encoded, container, index):
             # Include the previous entry's redundant closing parentheses.
             previous_end = _node_span(encoded_lines, elements[index - 1])[1]
             previous_item_end, _ = _scan_item_tail(encoded[previous_end:start])
-            shares_line = b"\n" not in encoded[previous_end + previous_item_end : start]
+            shares_line = (
+                _line_break_at(encoded, previous_end + previous_item_end, start) == -1
+            )
         comma = _next_comma(encoded, end)
         if shares_line and b"#" in encoded[end:comma]:
             # A comment of the line shared with another entry comes before
@@ -1225,30 +1844,56 @@ def _remove_list_item(encoded, container, index):
             # comma, or from this entry's line when the comment follows it.
             comma = _next_comma(encoded, cut)
             if b"#" in encoded[comma:start]:
-                cut = encoded.rfind(b"\n", 0, start) + 1
+                cut = _line_start(encoded, start)
             else:
                 cut = comma
-                line_start = encoded.rfind(b"\n", 0, comma) + 1
+                line_start = _line_start(encoded, comma)
                 rest = _line_tail(encoded, end)
                 if not encoded[line_start:comma].strip() and not rest.strip():
                     # The comma's line held only this entry: drop the line.
                     cut = line_start
                     end += len(rest)
-                    end += 2 if encoded[end : end + 2] == b"\r\n" else 1
+                    end += len(_line_break_bytes(encoded, end))
         start = cut
     elif has_comma:
         end = _next_comma(encoded, end) + 1
     return encoded[:start] + encoded[end:], lines
 
 
+# A line break as Python reads one: CRLF, a lone CR or LF. Matches the empty
+# string at the end of the file, where the last line may have none.
+_LINE_BREAK_RE = re.compile(rb"\r\n|\r|\n|$")
+
+
+def _line_break_bytes(encoded, offset):
+    """The line break at offset in encoded: b"" at the end of the file."""
+    match = _LINE_BREAK_RE.match(encoded, offset)
+    # The pattern also matches the empty string at the end.
+    return match[0] if match else b""
+
+
+def _line_break_at(encoded, start, end=None):
+    """Where the first CR or LF in encoded[start:end] is, or -1."""
+    match = re.compile(rb"[\r\n]").search(
+        encoded, start, len(encoded) if end is None else end
+    )
+    return -1 if match is None else match.start()
+
+
+def _line_start(encoded, position):
+    """Where the line holding position starts."""
+    return max(encoded.rfind(b"\n", 0, position), encoded.rfind(b"\r", 0, position)) + 1
+
+
+def _line_number(encoded, position):
+    """The 1-based line of position, counting CRLF as one line break."""
+    return len(re.findall(rb"\r\n|\r|\n", encoded[:position])) + 1
+
+
 def _line_tail(encoded, end):
     """The rest of the line after end, without its line break."""
-    line_end = len(encoded)
-    for newline in (b"\n", b"\r"):
-        position = encoded.find(newline, end)
-        if position != -1:
-            line_end = min(line_end, position)
-    return encoded[end:line_end]
+    newline = _line_break_at(encoded, end)
+    return encoded[end:] if newline == -1 else encoded[end:newline]
 
 
 def _reorder_list_items(encoded, container, order):
@@ -1292,7 +1937,7 @@ def _reorder_list_items(encoded, container, order):
             if comment and end == closing:
                 # The closing bracket follows on this line: move it to its
                 # own line, so the comment doesn't swallow it.
-                line = encoded_lines[container.lineno - 1].decode("utf-8")
+                line = _line_text(encoded_lines, container.lineno)
                 indent = line[: len(line) - len(line.lstrip())]
                 replacement += f"{_newline(encoded)}{indent}".encode("utf-8")
         else:
@@ -1487,7 +2132,7 @@ def _require_editable_settings(config_path, username, names):
     """
     if not names:
         return set()
-    encoded = Path(config_path).read_bytes()
+    encoded = _read_config_bytes(config_path)
     node = next(
         (
             node
@@ -1569,6 +2214,7 @@ def _set_streamer_settings(encoded, key, changed):
     return encoded
 
 
+@_holding_config_mutex
 def enable_analytics_dashboard(
     config_path,
     password,
@@ -1595,31 +2241,44 @@ def enable_analytics_dashboard(
     rather than overwriting host/port/password with fresh defaults); only
     replaces it when it is still unset (e.g. `ANALYTICS_CONFIG = None`).
     """
-    source = Path(config_path).read_text(encoding="utf-8")
-    analytics_config_node = _assignment(ast.parse(source), "ANALYTICS_CONFIG")
-    if analytics_config_node is None:
-        raise ConfigEditError("ANALYTICS_CONFIG assignment not found in config.py.")
-    _set_dict_items(config_path, "MINER_CONFIG", {"enable_analytics": "True"})
-    if isinstance(analytics_config_node, ast.Dict):
-        return
+    with _config_edit(config_path):
+        source = _read_config_source(config_path)
+        analytics_config_node = _assignment(ast.parse(source), "ANALYTICS_CONFIG")
+        if analytics_config_node is None:
+            raise ConfigEditError("ANALYTICS_CONFIG assignment not found in config.py.")
+        if not isinstance(analytics_config_node, ast.Dict) and not (
+            isinstance(analytics_config_node, ast.Constant)
+            and analytics_config_node.value is None
+        ):
+            # Only an unset value gets the defaults: anything else, such as
+            # dict(port=...), holds settings the defaults would replace.
+            raise ConfigEditError(
+                "ANALYTICS_CONFIG in config.py isn't a literal dictionary or "
+                "None, so the dashboard can't turn it on without replacing "
+                "its settings. Turn it on in config.py instead."
+            )
+        _set_dict_items(config_path, "MINER_CONFIG", {"enable_analytics": "True"})
+        if isinstance(analytics_config_node, ast.Dict):
+            return
 
-    # The MINER_CONFIG edit may have shifted the assignment's source offsets.
-    source = Path(config_path).read_text(encoding="utf-8")
-    analytics_config_node = _assignment(ast.parse(source), "ANALYTICS_CONFIG")
+        # The MINER_CONFIG edit may have shifted the assignment's source offsets.
+        source = _read_config_source(config_path)
+        analytics_config_node = _assignment(ast.parse(source), "ANALYTICS_CONFIG")
 
-    rendered = (
-        "{\n"
-        f"    'host': {host!r},\n"
-        f"    'port': {port},\n"
-        f"    'refresh': {refresh},\n"
-        f"    'days_ago': {days_ago},\n"
-        f"    'password': {password!r},\n"
-        f"    'log_poll_interval': {log_poll_interval},\n"
-        "}"
-    )
-    _replace_config_node(config_path, analytics_config_node, rendered)
+        rendered = (
+            "{\n"
+            f"    'host': {host!r},\n"
+            f"    'port': {port},\n"
+            f"    'refresh': {refresh},\n"
+            f"    'days_ago': {days_ago},\n"
+            f"    'password': {password!r},\n"
+            f"    'log_poll_interval': {log_poll_interval},\n"
+            "}"
+        ).replace("\n", _newline(_read_config_bytes(config_path)))
+        _replace_config_node(config_path, analytics_config_node, rendered)
 
 
+@_holding_config_mutex
 def set_miner_username(config_path, username):
     """Set MINER_CONFIG['username'] - the Twitch account the miner logs in
     as - on an existing configuration.
@@ -1634,8 +2293,35 @@ def set_miner_username(config_path, username):
     username = username.strip()
     if not STREAMER_RE.fullmatch(username):
         raise ConfigEditError("Enter a valid Twitch username.")
-    _set_dict_items(config_path, "MINER_CONFIG", {"username": repr(username)})
+    with _config_edit(config_path):
+        _set_dict_items(config_path, "MINER_CONFIG", {"username": repr(username)})
     return username
+
+
+def _require_readable_source_priority(node):
+    """Refuse a partial source update that would start from a guessed order.
+
+    The update keeps the sources it isn't given in their current order, so
+    that order must be readable: no entry (or None, which the miner also
+    replaces with the default order), or a literal list of StreamerSource
+    members. Anything else, such as a variable, would be read as missing and
+    replaced with the default order.
+    """
+    if node is None or (isinstance(node, ast.Constant) and node.value is None):
+        return
+    if isinstance(node, (ast.List, ast.Tuple)) and all(
+        isinstance(item, ast.Attribute)
+        and isinstance(item.value, ast.Name)
+        and item.value.id == "StreamerSource"
+        for item in node.elts
+    ):
+        return
+    raise ConfigEditError(
+        "MINER_CONFIG['streamer_source_priority'] in config.py isn't a plain "
+        "list of StreamerSource values, so the dashboard can't change the "
+        "stream sources without changing their order. Edit it in config.py "
+        "instead."
+    )
 
 
 def _write_logger_settings(config_path, values):
@@ -1647,10 +2333,16 @@ def _write_logger_settings(config_path, values):
         )
         for name, value in values.items()
     }
+    _require_logger_settings_editable(config_path)
+    if {"console_level", "file_level"} & set(values):
+        # The levels are written as logging.<LEVEL>.
+        _ensure_config_import(config_path, "import logging", ("MINER_CONFIG",))
     _write_call_keywords(
         config_path,
         lambda tree: _dict_item(_assignment(tree, "MINER_CONFIG"), "logger_settings"),
         rendered,
+        "MINER_CONFIG['logger_settings']",
+        _logger_settings_positional_fields(),
     )
 
 
@@ -1682,43 +2374,148 @@ def _notification_expression(provider, values, existing):
     return call
 
 
+def _call_argument(call, name, positional=()):
+    """The argument a call passes for name, by keyword or position, or None."""
+    keyword = _call_keyword(call, name)
+    if keyword is not None:
+        return keyword.value
+    given = tuple(positional)[: len(call.args)]
+    if name in given:
+        return call.args[given.index(name)]
+    return None
+
+
+def _call_may_supply(call, name):
+    """Whether * or ** arguments of the call may pass name."""
+    if any(isinstance(argument, ast.Starred) for argument in call.args):
+        return True
+    for keyword in call.keywords:
+        if keyword.arg is None:
+            unpacked = _unpacked_dict_keys(keyword.value)
+            if unpacked is None or name in unpacked:
+                return True
+    return False
+
+
+def _logger_settings_argument(tree, name):
+    logger_settings = _dict_item(_assignment(tree, "MINER_CONFIG"), "logger_settings")
+    if not isinstance(logger_settings, ast.Call):
+        return None
+    return _call_argument(logger_settings, name, _logger_settings_positional_fields())
+
+
+def _is_constructor_call(node, constructor, tree, module):
+    """Whether node calls the real constructor, so its signature applies.
+
+    Only the plain name imported from the project module counts: a helper
+    with the same name, a qualified name or a name bound some other way may
+    take different arguments. Raises ConfigEditError when config.py also
+    rebinds the name.
+    """
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == constructor
+        and _imports_constructor(tree, f"from {module} import {constructor}")
+    )
+
+
+def _imports_constructor(tree, statement):
+    """Whether config.py imports this before MINER_CONFIG uses it, and binds
+    the name no other way before then (ConfigEditError when it may)."""
+    _require_import_unshadowed(tree, statement, ("MINER_CONFIG",))
+    return _has_config_import(tree, statement, ("MINER_CONFIG",))
+
+
+def _require_consistent_email_tls(existing, values):
+    """Refuse an Email save that would enable both SSL and STARTTLS.
+
+    Email() raises ValueError for that, which would stop config.py loading.
+    A setting the save doesn't change keeps its value in config.py, or the
+    constructor default when it isn't given.
+    """
+    if existing is not None and not {"use_ssl", "starttls"} & set(values):
+        return
+    final = {}
+    for name, default in (("use_ssl", False), ("starttls", True)):
+        if name in values:
+            final[name] = values[name]
+            continue
+        node = (
+            None
+            if existing is None
+            else _call_argument(existing, name, NOTIFICATION_POSITIONAL_FIELDS["email"])
+        )
+        if node is None and existing is not None and _call_may_supply(existing, name):
+            node = existing
+        if node is None:
+            final[name] = default
+        elif isinstance(node, ast.Constant):
+            final[name] = node.value
+        else:
+            raise ConfigEditError(
+                f"The email notification's {name} in config.py isn't a plain "
+                "value, so the dashboard can't tell whether SSL and STARTTLS "
+                "would both be on. Edit it in config.py instead."
+            )
+    if final["use_ssl"] and final["starttls"]:
+        raise ConfigEditError("Email SSL and STARTTLS cannot both be enabled.")
+
+
 def _write_notification(config_path, provider, values):
-    source = Path(config_path).read_text(encoding="utf-8")
-    tree = ast.parse(source)
+    # Check before reading the notifier: a LoggerSettings entry or argument
+    # the miner doesn't use as written would make the read below, and the
+    # decision that there's nothing to change, wrong.
+    _require_logger_settings_editable(config_path, {provider})
+    tree = ast.parse(_read_config_source(config_path))
     logger_settings = _dict_item(_assignment(tree, "MINER_CONFIG"), "logger_settings")
     if not isinstance(logger_settings, ast.Call):
         raise ConfigEditError(
             "MINER_CONFIG['logger_settings'] must be LoggerSettings(...)."
         )
-    keyword = _call_keyword(logger_settings, provider)
-    existing = keyword.value if keyword is not None else None
-    if not isinstance(existing, ast.Call) and values.get("enabled") is not True:
-        return
+    existing = _logger_settings_argument(tree, provider)
+    if isinstance(existing, ast.Constant) and existing.value is None:
+        existing = None
+    logger_settings_arguments = {
+        "find_call": lambda tree: _dict_item(
+            _assignment(tree, "MINER_CONFIG"), "logger_settings"
+        ),
+        "label": "MINER_CONFIG['logger_settings']",
+        "positional": _logger_settings_positional_fields(),
+    }
     if values.get("enabled") is False:
-        _write_call_keywords(
+        if existing is not None:
+            _write_call_keywords(
+                config_path, values={provider: "None"}, **logger_settings_arguments
+            )
+        return
+    constructor = provider.title()
+    if existing is not None and not _is_constructor_call(
+        existing, constructor, tree, f"TwitchChannelPointsMiner.classes.{constructor}"
+    ):
+        # A variable or helper call: the dashboard can't read its settings,
+        # and writing over it would lose them.
+        raise ConfigEditError(
+            f"The {provider} notification in config.py isn't written as "
+            f"{constructor}(...), so the dashboard can't change it. Edit it "
+            "in config.py instead."
+        )
+    if existing is None and values.get("enabled") is not True:
+        # Nothing to write, so nothing that could fail to load.
+        return
+    if provider == "email":
+        _require_consistent_email_tls(existing, values)
+    if existing is None:
+        _ensure_config_import(
             config_path,
-            lambda tree: _dict_item(
-                _assignment(tree, "MINER_CONFIG"), "logger_settings"
-            ),
-            {provider: "None"},
+            f"from TwitchChannelPointsMiner.classes.{constructor} import {constructor}",
+            ("MINER_CONFIG",),
+        )
+        rendered = ast.unparse(_notification_expression(provider, values, None))
+        _write_call_keywords(
+            config_path, values={provider: rendered}, **logger_settings_arguments
         )
         return
-    else:
-        if not isinstance(existing, ast.Call):
-            constructor = provider.title()
-            _ensure_config_import(
-                config_path,
-                f"from TwitchChannelPointsMiner.classes.{constructor} import {constructor}",
-            )
-            rendered = ast.unparse(_notification_expression(provider, values, None))
-            _write_call_keywords(
-                config_path,
-                lambda tree: _dict_item(
-                    _assignment(tree, "MINER_CONFIG"), "logger_settings"
-                ),
-                {provider: rendered},
-            )
-            return
     rendered_values = {}
     for name, value in values.items():
         if name == "enabled" or value == "":
@@ -1730,41 +2527,183 @@ def _write_notification(config_path, provider, values):
         )
     _write_call_keywords(
         config_path,
-        lambda tree: (
-            _call_keyword(
-                _dict_item(_assignment(tree, "MINER_CONFIG"), "logger_settings"),
-                provider,
-            ).value
-        ),
+        lambda tree: _logger_settings_argument(tree, provider),
         rendered_values,
+        f"The {provider} notification settings",
+        NOTIFICATION_POSITIONAL_FIELDS[provider],
     )
 
 
-def _with_config_import(encoded, statement):
-    source = encoded.decode("utf-8")
-    if statement in source:
+def _import_bindings(node):
+    """(level, module, imported name, bound name) for each name node binds."""
+    if isinstance(node, ast.ImportFrom):
+        return {
+            (node.level, node.module, alias.name, alias.asname or alias.name)
+            for alias in node.names
+        }
+    if isinstance(node, ast.Import):
+        return {
+            (0, None, alias.name, alias.asname or alias.name.split(".")[0])
+            for alias in node.names
+        }
+    return set()
+
+
+def _assigns_to(node, names):
+    targets = node.targets if isinstance(node, ast.Assign) else []
+    if isinstance(node, ast.AnnAssign):
+        targets = [node.target]
+    return any(
+        isinstance(target, ast.Name) and target.id in names for target in targets
+    )
+
+
+def _first_use(tree, name, used_in):
+    """Index of the first top-level statement that reads name or that an edit
+    will write it into (an assignment to one of used_in)."""
+    for index, node in enumerate(tree.body):
+        if _assigns_to(node, used_in) or any(
+            isinstance(child, ast.Name) and child.id == name for child in ast.walk(node)
+        ):
+            return index
+    return len(tree.body)
+
+
+def _has_config_import(tree, statement, used_in=()):
+    """Whether every name statement binds is already imported in time.
+
+    Read from the parsed source, so a commented-out copy of the statement
+    doesn't count. An import counts only above the first statement that uses
+    the name; one further down runs too late.
+    """
+    for binding in _import_bindings(ast.parse(statement).body[0]):
+        level, module, _, bound = binding
+        above = tree.body[: _first_use(tree, bound, used_in)]
+        present = set()
+        for node in above:
+            present |= _import_bindings(node)
+        if binding not in present and (level, module, "*", "*") not in present:
+            return False
+    return True
+
+
+def _require_unshadowed(tree, expected, used_in):
+    """Refuse an edit that writes a reference to a name config.py may bind.
+
+    expected maps each bound name to the import binding (see import_binding)
+    the written reference relies on. A name the module also binds another
+    way (logging = ..., an alias, a def...) may not be that import where the
+    edit writes it, and adding the import could replace the config's own
+    value. The edit writes into a top-level assignment to one of used_in, so
+    only module-level bindings up to that statement can shadow it; a
+    function's own `import logging` or a parameter named logging can't.
+    """
+    edited = next(
+        (index for index, node in enumerate(tree.body) if _assigns_to(node, used_in)),
+        len(tree.body),
+    )
+    rebound = rebound_names(
+        ast.Module(body=tree.body[: edited + 1], type_ignores=[]),
+        expected,
+        module_scope=True,
+    )
+    for bound in expected:
+        if bound in rebound:
+            raise ConfigEditError(
+                f"config.py may bind {bound} itself (an assignment, another "
+                f"import or a wildcard import), so the dashboard can't safely "
+                f"write a {bound} reference. Edit it in config.py instead."
+            )
+
+
+def _require_import_unshadowed(tree, statement, used_in):
+    requested = ast.parse(statement).body[0]
+    _require_unshadowed(
+        tree,
+        {
+            binding[3]: binding
+            for binding in (
+                import_binding(requested, alias) for alias in requested.names
+            )
+        },
+        used_in,
+    )
+
+
+def _require_builtin_unshadowed(config_path, name, used_in):
+    """Refuse writing a builtin's name that config.py may bind to something else."""
+    _require_unshadowed(
+        ast.parse(_read_config_source(config_path)),
+        {name: (0, "builtins", name, name)},
+        used_in,
+    )
+
+
+def _with_config_import(encoded, statement, used_in=()):
+    """Add statement to config.py unless its names are already imported.
+
+    used_in names the top-level assignments the caller's edit writes the
+    imported names into, when that edit isn't in encoded yet.
+    """
+    try:
+        tree = ast.parse(encoded)
+    except (SyntaxError, ValueError) as error:
+        raise ConfigEditError(
+            f"Refusing to edit a configuration that does not parse: {error}"
+        ) from error
+    _require_import_unshadowed(tree, statement, used_in)
+    if _has_config_import(tree, statement, used_in):
         return encoded
-    lines = source.splitlines(keepends=True)
-    insertion = 1 if lines and "coding" in lines[0] else 0
-    lines.insert(insertion, statement + _newline(encoded))
-    return "".join(lines).encode("utf-8")
+    # A BOM must stay the file's first bytes, and ast columns don't count it,
+    # so the import is placed in the file without it and the BOM put back.
+    bom = codecs.BOM_UTF8 if encoded.startswith(codecs.BOM_UTF8) else b""
+    encoded = encoded[len(bom) :]
+    # Below the shebang, encoding declaration, docstring and __future__
+    # imports, which must stay first, and above every other statement.
+    line, col_offset = module_header_end(encoded.decode("utf-8"), tree)
+    newline = _newline(encoded).encode("utf-8")
+    inserted = statement.encode("utf-8") + newline
+    # bytes.splitlines() breaks lines exactly where the tokenizer does, and
+    # ast columns are UTF-8 byte offsets.
+    lines = encoded.splitlines(keepends=True)
+    if col_offset:
+        # The first statement shares the header's last line, after a `;`.
+        lines[line] = lines[line][:col_offset] + inserted + lines[line][col_offset:]
+        return bom + b"".join(lines)
+    if line and not lines[line - 1].endswith((b"\n", b"\r")):
+        lines[line - 1] += newline
+    lines.insert(line, inserted)
+    return bom + b"".join(lines)
 
 
-def _ensure_config_import(config_path, statement):
+def _ensure_config_import(config_path, statement, used_in=()):
     path = Path(config_path)
-    encoded = path.read_text(encoding="utf-8").encode("utf-8")
-    updated = _with_config_import(encoded, statement)
+    # Read bytes, so adding an import doesn't rewrite the file's line endings.
+    encoded = _read_config_bytes(path)
+    updated = _with_config_import(encoded, statement, used_in)
     if updated != encoded:
-        _replace_config_bytes(path, updated, stat.S_IMODE(path.stat().st_mode))
+        # The placement follows physical lines, so a header continued with a
+        # backslash can still get a misplaced import. Refuse it unsaved.
+        _require_parses(updated)
+        _store_config_bytes(path, updated)
 
 
 def _validate_streamer_settings(settings: object) -> dict[str, Any]:
     """Return the per-streamer settings, or raise ConfigEditError."""
     if not isinstance(settings, dict) or set(settings) - STREAMER_SETTING_NAMES:
         raise ConfigEditError("Unsupported per-streamer setting.")
-    for name in STREAMER_SETTING_NAMES - {"chat", "points_limit"}:
+    for name in STREAMER_SETTING_NAMES - {"chat", "points_limit", "streak_only"}:
         if name in settings and not isinstance(settings[name], bool):
             raise ConfigEditError(f"{name} must be true or false.")
+    if "streak_only" in settings:
+        streak_only = settings["streak_only"]
+        if not isinstance(streak_only, bool) and (
+            not isinstance(streak_only, int) or streak_only <= 0
+        ):
+            raise ConfigEditError(
+                "streak_only must be true, false, or a positive integer "
+                "number of minutes."
+            )
     if "chat" in settings and settings["chat"] not in CHAT_PRESENCES:
         raise ConfigEditError("Invalid chat presence.")
     points_limit = settings.get("points_limit")
@@ -1815,14 +2754,23 @@ def _runtime_notification_events(values):
 def update_managed_web_config(
     config_path: str | os.PathLike[str], payload: object
 ) -> WebConfig:
-    """Apply one dashboard change; ``payload`` is the request's JSON body."""
+    """Apply one Config tab action to config.py; ``payload`` is the request's
+    JSON body.
+
+    A pending web-config.json migration runs first, as its own write: when
+    the action is then refused, config.py keeps the migrated settings (and
+    web-config.json is gone), but nothing of the action is written.
+    """
     with CONFIG_FILE_MUTEX:
         migrate_web_config(config_path)
-        return _update_managed_web_config(config_path, payload)
+        # One write for the whole action, so a refused part leaves config.py
+        # exactly as it was after the migration.
+        with _config_edit(config_path):
+            return _update_managed_web_config(config_path, payload)
 
 
 def _update_managed_web_config(
-    config_path: str | os.PathLike[str], payload: object
+    config_path: str | os.PathLike[str], payload: object, migrating: bool = False
 ) -> WebConfig:
     if not isinstance(payload, dict):
         raise ConfigEditError("The configuration update must be a JSON object.")
@@ -1945,6 +2893,7 @@ def _update_managed_web_config(
             _ensure_config_import(
                 config_path,
                 "from TwitchChannelPointsMiner.classes.Settings import CategorySort",
+                ("MINE_CONFIG",),
             )
         _set_dict_items(config_path, "MINE_CONFIG", rendered)
     elif action == "update_sources":
@@ -1955,22 +2904,110 @@ def _update_managed_web_config(
             or any(not isinstance(value, bool) for value in values.values())
         ):
             raise ConfigEditError("Invalid stream source controls.")
+        turned_off = [name for name in ALWAYS_ON_SOURCES if values.get(name) is False]
+        if turned_off and not migrating:
+            raise ConfigEditError(
+                "The Explicit streamers and Categories sources can't be turned "
+                "off. To stop mining them, empty STREAMERS or "
+                "MINE_CONFIG['categories'] in config.py."
+            )
+        for name in turned_off:
+            # It is still taken out of the list, as it always was, which moves
+            # it after the sources the list names.
+            logger.warning(
+                "web-config.json turned the %s stream source off, but the miner "
+                "can't turn it off: it still mines it, after the sources "
+                "streamer_source_priority lists. To stop mining it, empty %s in "
+                "config.py.",
+                name,
+                "STREAMERS" if name == "streamers" else "MINE_CONFIG['categories']",
+            )
         order = payload.get("order")
         if order is not None and (
             not isinstance(order, list) or sorted(order) != sorted(SOURCE_NAMES)
         ):
             raise ConfigEditError("Invalid stream source order.")
+        if order is not None:
+            # Written where they were dragged: left out, the miner would move
+            # them after the others.
+            values = {**values, **{name: True for name in ALWAYS_ON_SOURCES}}
         override_streamer_drops = payload.get("category_drops_override_streamers")
         if override_streamer_drops is not None and not isinstance(
             override_streamer_drops, bool
         ):
             raise ConfigEditError("Category Drops override must be true or false.")
         source_names = SOURCE_ENUM_BY_NAME
-        source = Path(config_path).read_text(encoding="utf-8")
-        miner = _simple_value(_assignment(ast.parse(source), "MINER_CONFIG")) or {}
-        priority = list(
-            miner.get("streamer_source_priority")
-            or ("STREAMERS", "FOLLOWERS", "CATEGORIES", "BADGES", "WILDCARD_CATEGORIES")
+        source = _read_config_source(config_path)
+        tree = ast.parse(source)
+        miner_node = _assignment(tree, "MINER_CONFIG")
+        if not isinstance(miner_node, ast.Dict):
+            raise ConfigEditError("MINER_CONFIG must be a literal dictionary.")
+        mine_node = _assignment(tree, "MINE_CONFIG")
+        if not migrating:
+            # The switches show read-only; a save couldn't change what the
+            # miner gets.
+            _require_config_dicts_unchanged(tree)
+        flag_keys = {
+            "followers": "followers",
+            "badges": "auto_mine_badge_drops",
+            "wildcard_categories": "wildcard_categories",
+        }
+        written = [flag_keys[name] for name in values if name in flag_keys]
+        if override_streamer_drops is not None:
+            written.append("category_drops_override_streamers")
+        for key in written if not migrating else ():
+            # The dashboard shows these switches read-only; a save must not
+            # replace a value it couldn't show.
+            if _source_flag_unreadable(mine_node, key):
+                raise ConfigEditError(
+                    f"MINE_CONFIG[{key!r}] in config.py isn't True or False, so "
+                    "the dashboard can't tell whether it is on. Edit it in "
+                    "config.py instead."
+                )
+        for name, (key, _, _) in SOURCE_PREREQUISITES.items() if not migrating else ():
+            # Turning a source on needs its prerequisite read as the miner
+            # reads it: a later ** mapping or computed key can turn it off.
+            if values.get(name) is True and isinstance(mine_node, ast.Dict):
+                _require_dict_edit_allowed(mine_node, "MINE_CONFIG", key)
+                if _source_flag_unreadable(mine_node, key):
+                    raise ConfigEditError(
+                        f"MINE_CONFIG[{key!r}] in config.py isn't True or False, "
+                        "so the dashboard can't tell whether it is on. Edit it "
+                        "in config.py instead."
+                    )
+        for name in _locked_sources(mine_node) if not migrating else ():
+            # Shown locked off: turning it on would change nothing.
+            if values.get(name) is True:
+                raise ConfigEditError(
+                    SOURCE_PREREQUISITES[name][2] + " Turn it on first."
+                )
+        # Before anything is read from the entry: a later ** mapping or
+        # computed key may set the priority the miner uses, even when the
+        # save would leave the literal entry as it is.
+        _require_dict_edit_allowed(
+            miner_node, "MINER_CONFIG", "streamer_source_priority"
+        )
+        priority_node = _dict_item(miner_node, "streamer_source_priority")
+        _require_readable_source_priority(priority_node)
+        # Read the entry itself, not all of MINER_CONFIG: an unrelated key the
+        # reader can't represent would make the whole dict unreadable. A
+        # missing, None or empty priority means the default order, both to
+        # the miner (it appends every source a list leaves out, in that
+        # order) and to the dashboard's reader.
+        default_priority = [
+            "STREAMERS",
+            "FOLLOWERS",
+            "CATEGORIES",
+            "BADGES",
+            "WILDCARD_CATEGORIES",
+        ]
+        stored_empty = (
+            isinstance(priority_node, (ast.List, ast.Tuple)) and not priority_node.elts
+        )
+        priority = (
+            [cast(ast.Attribute, item).attr for item in priority_node.elts]
+            if isinstance(priority_node, (ast.List, ast.Tuple)) and not stored_empty
+            else list(default_priority)
         )
         if order is not None:
             # A single payload carries both enablement and position: rebuild
@@ -1986,26 +3023,57 @@ def _update_managed_web_config(
                 for name in order
                 if values.get(name, currently_enabled[name]) is True
             ]
+            if (
+                _followers_unlisted(priority_node, mine_node)
+                and values.get("followers", True) is True
+            ):
+                # Kept out, so followed channels keep their watch streaks off.
+                # The miner then adds it after the listed sources, followed by
+                # the rest in the default order, so only the sources before it
+                # are written, and an order that can't come out is refused.
+                # In the posted order, with Followers where it was dragged.
+                wanted = [
+                    source_names[name]
+                    for name in order
+                    if name == "followers" or source_names[name] in priority
+                ]
+                priority = wanted[: wanted.index("FOLLOWERS")]
+                runs = priority + [
+                    item for item in default_priority if item not in priority
+                ]
+                if not priority or [item for item in runs if item in wanted] != wanted:
+                    raise ConfigEditError(
+                        "streamer_source_priority in config.py leaves "
+                        "StreamerSource.FOLLOWERS out, so followed channels "
+                        "come after the listed sources and the rest follow in "
+                        "the default order. Keep that order, or add "
+                        "StreamerSource.FOLLOWERS to the list in config.py "
+                        "(which also gives followed channels watch streaks)."
+                    )
         else:
             for name, enabled in values.items():
                 member = source_names[name]
                 if enabled and member not in priority:
                     priority.append(member)
-                elif not enabled and member in priority:
-                    priority.remove(member)
-        _ensure_config_import(
-            config_path,
-            "from TwitchChannelPointsMiner.classes.Settings import StreamerSource",
-        )
-        _set_dict_items(
-            config_path,
-            "MINER_CONFIG",
-            {
-                "streamer_source_priority": "["
-                + ", ".join(f"StreamerSource.{name}" for name in priority)
-                + "]"
-            },
-        )
+                elif not enabled:
+                    # Every copy: a repeated member would keep the source on.
+                    priority = [item for item in priority if item != member]
+        if not (stored_empty and priority == default_priority):
+            # An empty list the save leaves in the default order stays [].
+            _ensure_config_import(
+                config_path,
+                "from TwitchChannelPointsMiner.classes.Settings import StreamerSource",
+                ("MINER_CONFIG",),
+            )
+            _set_dict_items(
+                config_path,
+                "MINER_CONFIG",
+                {
+                    "streamer_source_priority": "["
+                    + ", ".join(f"StreamerSource.{name}" for name in priority)
+                    + "]"
+                },
+            )
         mine_values = {}
         if "followers" in values:
             mine_values["followers"] = repr(values["followers"])
@@ -2041,6 +3109,7 @@ def _update_managed_web_config(
         if "enabled" in values:
             miner_values["update_check"] = repr(values["enabled"])
         if values.get("startup_only") is True:
+            _require_builtin_unshadowed(config_path, "float", ("MINER_CONFIG",))
             miner_values["update_check_interval_hours"] = 'float("inf")'
         elif "interval_hours" in values:
             miner_values["update_check_interval_hours"] = repr(values["interval_hours"])
@@ -2057,6 +3126,31 @@ def _update_managed_web_config(
                 "MINER_CONFIG",
                 {"android_login": repr(values["android"])},
             )
+    elif action == "update_history":
+        values = payload.get("values") or {}
+        if not isinstance(values, dict) or set(values) - {
+            "retention_days",
+            "import_analytics",
+        }:
+            raise ConfigEditError("Unsupported History setting.")
+        rendered = {}
+        if "retention_days" in values:
+            days = values["retention_days"]
+            if (
+                not isinstance(days, int)
+                or isinstance(days, bool)
+                or not 0 <= days <= HISTORY_RETENTION_MAX_DAYS
+            ):
+                raise ConfigEditError(
+                    "History retention must be a whole number of days from 0 "
+                    f"to {HISTORY_RETENTION_MAX_DAYS}."
+                )
+            rendered["history_retention_days"] = repr(days)
+        if "import_analytics" in values:
+            if not isinstance(values["import_analytics"], bool):
+                raise ConfigEditError("import_analytics must be true or false.")
+            rendered["history_import_analytics"] = repr(values["import_analytics"])
+        _set_dict_items(config_path, "ANALYTICS_CONFIG", rendered)
     elif action == "update_notification":
         provider = payload.get("provider")
         if not isinstance(provider, str):
