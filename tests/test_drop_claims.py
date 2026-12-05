@@ -142,7 +142,16 @@ def test_campaign_link_from_inventory_reads_the_self_edge():
             "self": {"isAccountConnected": False},
             "accountLinkURL": "https://x.test",
         }
-    ) == {"campaign_id": "campaign-1", "connected": False, "url": "https://x.test"}
+    ) == {
+        "campaign_id": "campaign-1",
+        "connected": False,
+        "url": "https://x.test",
+        "ends_at": None,
+    }
+    # The raw end, for a refused claim's link warning.
+    assert DropClaims.campaign_link_from_inventory(
+        {"id": "campaign-1", "endAt": "2030-01-01T13:00:00Z"}
+    )["ends_at"] == ("2030-01-01T13:00:00Z")
     assert DropClaims.campaign_link_from_inventory(None) is None
 
 

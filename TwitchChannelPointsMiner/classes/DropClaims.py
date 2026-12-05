@@ -62,6 +62,9 @@ class DropClaims(object):
         "_pause_claims",
         "_start_claim_thread",
         "_journal_claim",
+        "_link_state_lock",
+        "_note_claim_link_warning",
+        "_clear_link_warning",
     ]
 
     def __init__(
@@ -76,6 +79,9 @@ class DropClaims(object):
         pause_claims: Callable[[float], bool] | None = None,
         start_claim_thread: Callable[..., bool] | None = None,
         journal_claim: Callable[..., None] | None = None,
+        link_state_lock: Callable[[], Any] | None = None,
+        note_claim_link_warning: Callable[[str, Any, Any], bool] | None = None,
+        clear_link_warning: Callable[[str], None] | None = None,
     ):
         """
         claim_rewards(drop_instance_id) sends the claim and returns the GQL
@@ -92,6 +98,17 @@ class DropClaims(object):
         shutdown knows of, and returns whether it started one.
         journal_claim(drop, variants, **details) writes an accepted claim to
         History's journal and never raises.
+        link_state_lock() returns the leaf lock that a channel listing holds
+        from reading accepted_drop_ids and unlinked_drop_claims until it has
+        logged its account-link warning (Twitch's
+        reward_group_finished_lock); an accepted claim and a refused claim's
+        warning are recorded under it. note_claim_link_warning(campaign_id,
+        campaign, campaign_link), called under that lock, records that a
+        refused claim warned about the campaign's game account link and
+        returns whether a listing already warned about it.
+        clear_link_warning(campaign_id) lets the campaign be warned about
+        again once one of its rewards was delivered; it takes the lock
+        itself.
         """
         self._claim_rewards = claim_rewards
         self._get_inventory = get_inventory
@@ -103,6 +120,11 @@ class DropClaims(object):
         self._pause_claims = pause_claims or self._sleep_then_check_stopping
         self._start_claim_thread = start_claim_thread or self._start_daemon_thread
         self._journal_claim = journal_claim
+        # Without one from Twitch, a lock of its own.
+        own_link_lock = Lock()
+        self._link_state_lock = link_state_lock or (lambda: own_link_lock)
+        self._note_claim_link_warning = note_claim_link_warning
+        self._clear_link_warning = clear_link_warning
         # Serializes claims: the sync and prompt-claim passes can reach the
         # same drop at once.
         self.claim_lock = Lock()
@@ -142,9 +164,13 @@ class DropClaims(object):
         # Twitch accepted the claim (even one it will not deliver until the
         # game account is linked), so the drop has nothing left to watch
         # while the inventory keeps listing it unclaimed. Called under the
-        # claim lock; inventory syncs never write this.
+        # claim lock; inventory syncs never write this. Also under the leaf
+        # link-state lock, which a listing holds from reading this set until
+        # it has logged its account-link warning: a claim accepted in
+        # between would make that warning wrong.
         if drop.id:
-            self.accepted_drop_ids = self.accepted_drop_ids | {str(drop.id)}
+            with self._link_state_lock():
+                self.accepted_drop_ids = self.accepted_drop_ids | {str(drop.id)}
         self._forget_inventory_minutes(drop)
 
     @staticmethod
@@ -163,6 +189,8 @@ class DropClaims(object):
             "campaign_id": campaign.get("id"),
             "connected": connected if isinstance(connected, bool) else None,
             "url": campaign.get("accountLinkURL") or None,
+            # Raw: the campaign's end, for a refused claim's link warning.
+            "ends_at": campaign.get("endAt") or None,
         }
 
     @staticmethod
@@ -315,7 +343,13 @@ class DropClaims(object):
         # the drop unclaimed. Not a claim: no Claim log, no DROP_CLAIM, no
         # analytics, and the caller keeps is_claimed False. Warn once per
         # campaign (again after a restart, as a reminder) and back off until
-        # the inventory reports the account linked.
+        # the inventory reports the account linked. The campaign is recorded
+        # as warned about with Twitch too (note_claim_link_warning), so
+        # neither path warns again once this entry ages out or the inventory
+        # stops listing the drop; it leaves that record the way a listing's
+        # warning does (a newer listing no longer asking for the link, or the
+        # campaign's end), or once the reward is delivered (see
+        # _forget_unlinked_claim).
         instance_id = drop.drop_instance_id
         self.accepted_drop_claims.pop(instance_id, None)
         campaign_id = self._link_campaign_id(campaign, campaign_link)
@@ -325,28 +359,35 @@ class DropClaims(object):
             game = campaign.game or {}
             category_name = game.get("displayName") or game.get("name")
         url = campaign_link.get("url") if isinstance(campaign_link, dict) else None
-        alive = self.unlinked_drop_claims
-        already_warned = instance_id in alive or (
-            campaign_id is not None
-            and any(entry["campaign_id"] == campaign_id for entry in alive.values())
-        )
-        self.unlinked_drop_claims = {
-            **alive,
-            instance_id: {
-                "stamp": now,
-                "campaign_id": campaign_id,
-                "drop_id": str(drop.id) if getattr(drop, "id", None) else None,
-                "campaign": campaign_name,
-                "category": category_name,
-                "url": url,
-                "drop": str(getattr(drop, "name", None) or "Unknown drop"),
-                "connected": (
-                    campaign_link.get("connected")
-                    if isinstance(campaign_link, dict)
-                    else None
-                ),
-            },
-        }
+        # Under the same leaf lock as a channel listing's link warning
+        # (Twitch.__remember_finished_reward_groups): whichever path comes
+        # first warns.
+        with self._link_state_lock():
+            alive = self.unlinked_drop_claims
+            already_warned = instance_id in alive or (
+                campaign_id is not None
+                and any(entry["campaign_id"] == campaign_id for entry in alive.values())
+            )
+            if campaign_id is not None and self._note_claim_link_warning is not None:
+                if self._note_claim_link_warning(campaign_id, campaign, campaign_link):
+                    already_warned = True
+            self.unlinked_drop_claims = {
+                **alive,
+                instance_id: {
+                    "stamp": now,
+                    "campaign_id": campaign_id,
+                    "drop_id": str(drop.id) if getattr(drop, "id", None) else None,
+                    "campaign": campaign_name,
+                    "category": category_name,
+                    "url": url,
+                    "drop": str(getattr(drop, "name", None) or "Unknown drop"),
+                    "connected": (
+                        campaign_link.get("connected")
+                        if isinstance(campaign_link, dict)
+                        else None
+                    ),
+                },
+            }
         self.mark_drop_accepted(drop)
         if not already_warned:
             logger.warning(
@@ -374,6 +415,10 @@ class DropClaims(object):
             for other in self.unlinked_drop_claims.values()
         ):
             return
+        if campaign_id is not None and self._clear_link_warning is not None:
+            # A reward of the campaign went out, so the account got linked:
+            # the campaign is warned about again if it needs a link later.
+            self._clear_link_warning(campaign_id)
         # Says what was observed: the inventory does not tell who claimed it.
         logger.info(
             f'Drops from "{entry["campaign"] or "Unknown campaign"}" have been '
@@ -619,6 +664,22 @@ class DropClaims(object):
                     )
                 if unlinked is not None:
                     self._forget_unlinked_claim(instance_id, unlinked, True)
+                elif (
+                    response.status == "ELIGIBLE_FOR_ALL"
+                    and self._clear_link_warning is not None
+                ):
+                    # Delivered with the account linked: a campaign a refused
+                    # claim warned about, whose entry is gone, is warned about
+                    # again if it needs a link later.
+                    linked_campaign_id = (
+                        self._link_campaign_id(campaign, campaign_link)
+                        or campaign_id_override
+                    )
+                    if linked_campaign_id and not any(
+                        entry["campaign_id"] == str(linked_campaign_id)
+                        for entry in self.unlinked_drop_claims.values()
+                    ):
+                        self._clear_link_warning(str(linked_campaign_id))
                 if campaign is not None:
                     remaining_drops = [
                         campaign_drop
